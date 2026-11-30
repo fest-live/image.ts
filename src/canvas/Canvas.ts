@@ -68,10 +68,7 @@ const isIdbPointer = (pointer: string): boolean =>
     pointer === WALLPAPER_IDB_MARKER || pointer.startsWith("idb:");
 
 /** Stored `blob:` is always dead after reload; oversized `data:` is a quota leftover. */
-const isUnusableStoredUrl = (pointer: string): boolean =>
-    pointer.startsWith("blob:") ||
-    (pointer.startsWith("data:") &&
-        (pointer.length > LOCAL_STORAGE_SAFE_CHARS || !/^data:image\//i.test(pointer)));
+const isUnusableStoredUrl = (pointer: string): boolean => (/^blob:/i.test(pointer) || (/^data:/i.test(pointer) && !/^data:image\//i.test(pointer)) ||  (pointer.length > LOCAL_STORAGE_SAFE_CHARS || !/^data:image\//i.test(pointer)));
 
 const revokeLiveObjectUrl = (): void => {
     wallpaperEpoch += 1;
@@ -222,6 +219,7 @@ const isInlinePayload = (url: string): boolean =>
  * Callers that only need the pointer should use {@link getWallpaperStoragePointer}.
  */
 export const resolveAppWallpaperUrl = async (): Promise<string> => {
+    if (liveObjectUrl) return liveObjectUrl;
     const pointer = readStoragePointer();
     if (isIdbPointer(pointer) || isUnusableStoredUrl(pointer)) {
         const url = await restoreWallpaperBlobUrl();
