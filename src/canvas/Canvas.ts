@@ -67,8 +67,21 @@ const currentOrientNumber = (): number =>
 const isIdbPointer = (pointer: string): boolean =>
     pointer === WALLPAPER_IDB_MARKER || pointer.startsWith("idb:");
 
-/** Stored `blob:` is always dead after reload; oversized `data:` is a quota leftover. */
-const isUnusableStoredUrl = (pointer: string): boolean => (/^blob:/i.test(pointer) || (/^data:/i.test(pointer) && !/^data:image\//i.test(pointer)) ||  (pointer.length > LOCAL_STORAGE_SAFE_CHARS || !/^data:image\//i.test(pointer)));
+/**
+ * Stored pointer that cannot be painted as-is.
+ *
+ * INVARIANT: only INLINE payloads are judged here. A normal URL
+ * (`/assets/wallpaper.jpg`, `https://…`) is perfectly paintable and must
+ * NEVER be reported unusable — doing so made every cold boot fall back to the
+ * bundled default and reset the user's wallpaper.
+ *
+ * - `blob:` — session-only, dead after reload.
+ * - `data:` that is not an image — not paintable.
+ * - `data:` longer than the localStorage budget — quota leftover.
+ */
+const isUnusableStoredUrl = (pointer: string): boolean =>
+    /^blob:/i.test(pointer) ||
+    (/^data:/i.test(pointer) && (!/^data:image\//i.test(pointer) || pointer.length > LOCAL_STORAGE_SAFE_CHARS));
 
 const revokeLiveObjectUrl = (): void => {
     wallpaperEpoch += 1;
@@ -1207,5 +1220,26 @@ if (typeof HTMLCanvasElement != "undefined") {
 export { UICanvas };
 export default UICanvas;
 
-//
-try { customElements.define('ui-canvas', UICanvas, {extends: 'canvas'}); } catch(e) {};
+/*
+ * Register the `ui-canvas` customized built-in.
+ *
+ * COMPAT: `customElements.define` throws `NotSupportedError` when the tag is
+ * already taken — by another copy of this module, or by another framework
+ * that owns the same tag. Registering must never break the host page, and it
+ * must never REPLACE an existing definition (that would break the other
+ * owner's behaviour).
+ *
+ * INVARIANT: the first registration wins; a foreign definition is left intact.
+ */
+const registerUiCanvas = (): void => {
+    const registry = (globalThis as { customElements?: CustomElementRegistry }).customElements;
+    if (!registry || typeof registry.define !== "function") return;
+    try {
+        if (typeof registry.get === "function" && registry.get("ui-canvas")) return;
+        registry.define("ui-canvas", UICanvas as unknown as CustomElementConstructor, { extends: "canvas" });
+    } catch {
+        /* Tag already taken by another owner — keep theirs. */
+    }
+};
+
+registerUiCanvas();

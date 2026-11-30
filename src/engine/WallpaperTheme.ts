@@ -9,7 +9,6 @@
 
 import { formatHex, oklch, parse } from "culori";
 import { getDominantColors } from "./KMean.js";
-import { Q } from "@fest-lib/lure";
 import { setStyleProperty } from "@fest-lib/style-lib";
 
 export type RgbTuple = [number, number, number];
@@ -67,6 +66,27 @@ const SEED_PROPS = [
     ["--secondary", "secondary"],
     ["--tertiary", "tertiary"],
 ] as const;
+
+/**
+ * Hosts that carry the wallpaper ink/paper tokens.
+ *
+ * WHY: this used to go through lure's `Q()` reactive DOM proxy. `@fest-lib/image`
+ * must not depend on a UI framework's DOM model — `Q` returns a live proxy whose
+ * `style` write targets ONE element, while this selector matches many. A plain
+ * `querySelectorAll` is the correct primitive and keeps image.ts framework-free.
+ */
+const THEME_HOST_SELECTOR =
+    "body, html, .wf-demo-root, ui-window, .view-explorer, [data-view='explorer'], " +
+    ".view-viewer, [data-view='viewer'], .view-settings, [data-view='settings'], " +
+    ".cw-network-view, .cw-network-view-host";
+
+/** Every element that carries the wallpaper theme tokens. */
+const themeTokenHosts = (): HTMLElement[] => {
+    if (typeof document === "undefined") return [];
+    const hosts = new Set<HTMLElement>();
+    document.querySelectorAll<HTMLElement>(THEME_HOST_SELECTOR).forEach((el) => hosts.add(el));
+    return [...hosts];
+};
 
 type OklchSample = {
     rgb: RgbTuple;
@@ -308,19 +328,26 @@ export const applyWallpaperPaperTokens = (
         setStyleProperty(host, "--env-launcher-fg-glow", glow);
     }
 
-    const globalQuery = Q("body, html, .wf-demo-root, ui-window, .view-explorer, [data-view='explorer'], .view-viewer, [data-view='viewer'], .view-settings, [data-view='settings'], .cw-network-view, .cw-network-view-host");
-    globalQuery.style.setProperty("--wallpaper-underlying-color", paper.underlying);
-    globalQuery.style.setProperty("--wallpaper-contrast-color", paper.contrast);
-    globalQuery.style.setProperty("--env-launcher-fg", paper.contrast);
-    globalQuery.style.setProperty("--env-launcher-fg-shadow", shadow);
-    globalQuery.style.setProperty("--env-launcher-fg-glow", glow);
+    for (const host of themeTokenHosts()) {
+        host.style.setProperty("--wallpaper-underlying-color", paper.underlying);
+        host.style.setProperty("--wallpaper-contrast-color", paper.contrast);
+        host.style.setProperty("--env-launcher-fg", paper.contrast);
+        host.style.setProperty("--env-launcher-fg-shadow", shadow);
+        host.style.setProperty("--env-launcher-fg-glow", glow);
+    }
 };
 
 
 //
 export const registerColorProperty = (name: string, initialValue: string = "#5a9ec8")=>{
     try {
-        CSS?.registerProperty?.({
+        /* COMPAT: `CSS?.registerProperty` throws ReferenceError when `CSS` itself is
+         * undeclared (older WebViews, non-browser hosts). Optional chaining does NOT
+         * guard an undeclared identifier — the global must be read through
+         * globalThis, and a duplicate registration must be tolerated. */
+        const cssApi = (globalThis as { CSS?: { registerProperty?: (d: any) => void } }).CSS;
+        if (typeof cssApi?.registerProperty !== "function") return;
+        cssApi.registerProperty({
             name,
             syntax: "<color>",
             inherits: true,
@@ -389,23 +416,12 @@ export const applyWallpaperThemeSeeds = (seeds: WallpaperThemeSeeds): void => {
     if (!isValidColor(next.tertiary)) return;
 
     /* Late-mounted views inherit :root; stamp open roots for shadow isolation. */
-    document
-        .querySelectorAll<HTMLElement>(
-            "body, html, .wf-demo-root, ui-window, .view-explorer, [data-view='explorer'], .view-viewer, [data-view='viewer'], .view-settings, [data-view='settings'], .cw-network-view, .cw-network-view-host"
-        )
-        .forEach((el) => {
-            setStyleProperty(el, "--color-primary", next.primary);
-            setStyleProperty(el, "--base-color", next.primary);
-            setStyleProperty(el, "--color-secondary", next.secondary);
-            setStyleProperty(el, "--color-tertiary", next.tertiary);
-        });
-
-    //
-    const globalQuery = Q("body, html, .wf-demo-root, ui-window, .view-explorer, [data-view='explorer'], .view-viewer, [data-view='viewer'], .view-settings, [data-view='settings'], .cw-network-view, .cw-network-view-host");
-    globalQuery.style.setProperty("--color-primary", next.primary);
-    globalQuery.style.setProperty("--base-color", next.primary);
-    globalQuery.style.setProperty("--color-secondary", next.secondary);
-    globalQuery.style.setProperty("--color-tertiary", next.tertiary);
+    for (const el of themeTokenHosts()) {
+        setStyleProperty(el, "--color-primary", next.primary);
+        setStyleProperty(el, "--base-color", next.primary);
+        setStyleProperty(el, "--color-secondary", next.secondary);
+        setStyleProperty(el, "--color-tertiary", next.tertiary);
+    }
 
     //
     document.dispatchEvent(
