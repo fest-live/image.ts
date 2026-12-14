@@ -8,6 +8,7 @@
  * non-canvas-layer hosts; layout sync helper for the interactive WallpaperComposer.
  */
 import { makeRAFCycle } from "@fest-lib/dom";
+import { yieldToMain } from "@fest-lib/core";
 
 /**
  * Underlying app canvas layer.
@@ -885,8 +886,11 @@ const bindCached = (cb, ctx) => {
 
 //
 const rafYield = ()=>{
+    // WHY: the canvas paint must land on the next frame; `yieldToMain` gives
+    // the browser a chance to paint, and the rAF promise is the fallback for a
+    // platform without a Scheduler. Both must settle — the race picks the first.
     return Promise.race([
-        scheduler?.yield(),
+        yieldToMain(),
         new Promise((rv)=> requestAnimationFrame(rv))
     ]);
 }

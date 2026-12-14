@@ -85,55 +85,78 @@ const initializeCentroids = (data: [number, number, number][], k): [number, numb
     return centroids;
 };
 
-// deprecated
-const preBlurPixels = async (imgURL)=>{
-    const blob   = (imgURL instanceof Blob || imgURL instanceof File) ? imgURL : (await fetch(imgURL)?.then?.((r)=>r?.blob?.()));
-    const bitmap = await createImageBitmap(blob);
-    const offset = new OffscreenCanvas(bitmap.width, bitmap.height);
-    const ctx: any = offset.getContext("2d"); ctx.filter = "blur(16px)";
-    ctx?.drawImage?.(bitmap, 0, 0, offset.width, offset.height); return offset;
-}
+/** Blur radius at full scale — scaled down with the downsample factor. */
+const PRE_BLUR_RADIUS = 16;
+/** KMeans only needs a coarse sample of the photo. */
+const DOWNSCALE = 0.125;
 
-//
+/**
+ * Decode the wallpaper and return a blurred, downsampled pixel list for KMeans.
+ *
+ * PERF: the old path blurred the FULL-SIZE image (`blur(16px)` on a 4000×3000
+ * photo = 12 M pixels) and THEN downsampled it to 1/8 — 63/64 of the blur
+ * work was thrown away. Downsampling first and blurring at the reduced scale
+ * does ~64× less work for the same visual result.
+ *
+ * PERF: the decoded `ImageBitmap` is closed in `finally`. It used to be left
+ * alive, so every wallpaper change leaked a full-size GPU allocation.
+ */
 const getClusterImageData = async (imgURL)=>{
-    //const blob   = (imgURL instanceof Blob || imgURL instanceof File) ? imgURL : (await fetch(imgURL)?.then?.((r)=>r?.blob?.()));
-    const bitmap = await preBlurPixels(imgURL);//await createImageBitmap(blob);
-    const offset = new OffscreenCanvas(bitmap.width * 0.125, bitmap.height * 0.125);
-    const ctx: any = offset.getContext("2d");
-    ctx?.drawImage?.(bitmap, 0, 0, offset.width, offset.height);
+    const blob = (imgURL instanceof Blob || imgURL instanceof File)
+        ? imgURL
+        : (await fetch(imgURL)?.then?.((r)=>r?.blob?.()));
+    const bitmap = await createImageBitmap(blob);
 
-    //
-    const img = ctx?.getImageData?.(0, 0, offset.width, offset.height, {
-        storageFormat: "float32",
-        pixelFormat: "rgba-float32",
-        colorSpace: "srgb"
-    });
+    try {
+        const width  = Math.max(1, Math.round(bitmap.width  * DOWNSCALE));
+        const height = Math.max(1, Math.round(bitmap.height * DOWNSCALE));
 
-    //
-    const data = img.data;
-    const allCount = (offset.width*offset.height)||0;
+        const offset = typeof OffscreenCanvas === "function"
+            ? new OffscreenCanvas(width, height)
+            : Object.assign(document.createElement("canvas"), { width, height });
 
-    //
-    const dv: number = 1 / 255;
-    const fp32: any[] = [];
-    for (let s=0;s<allCount;s++) {
-        // TODO: more smart method for color selection
-        const i4 = s * 4;
+        const ctx: any = offset.getContext("2d");
+        if (ctx) {
+            // The blur radius scales with the downsample factor: 16px at full
+            // scale is 2px here, which is the same relative softness.
+            ctx.filter = `blur(${Math.max(1, Math.round(PRE_BLUR_RADIUS * DOWNSCALE))}px)`;
+            ctx.drawImage(bitmap, 0, 0, width, height);
+        }
 
-        // @ts-ignore
-        fp32.push((data instanceof Float32Array || data instanceof Float16Array) ? [
-            (data?.[i4+0]||0),
-            (data?.[i4+1]||0),
-            (data?.[i4+2]||0)
-        ] : [
-            (data?.[i4+0]||0) * dv,
-            (data?.[i4+1]||0) * dv,
-            (data?.[i4+2]||0) * dv
-        ]);
+        const img = ctx?.getImageData?.(0, 0, width, height, {
+            storageFormat: "float32",
+            pixelFormat: "rgba-float32",
+            colorSpace: "srgb"
+        });
+
+        const data = img?.data;
+        if (!data) return [];
+
+        const allCount = (width * height) || 0;
+        const dv: number = 1 / 255;
+        const fp32: any[] = [];
+        for (let s=0;s<allCount;s++) {
+            // TODO: more smart method for color selection
+            const i4 = s * 4;
+
+            // @ts-ignore
+            fp32.push((data instanceof Float32Array || data instanceof Float16Array) ? [
+                (data?.[i4+0]||0),
+                (data?.[i4+1]||0),
+                (data?.[i4+2]||0)
+            ] : [
+                (data?.[i4+0]||0) * dv,
+                (data?.[i4+1]||0) * dv,
+                (data?.[i4+2]||0) * dv
+            ]);
+        }
+
+        return fp32;
+    } finally {
+        // INVARIANT: the decoded bitmap must be released — it holds a
+        // full-size GPU allocation until it is closed or garbage collected.
+        bitmap.close?.();
     }
-
-    //
-    return fp32;
 }
 
 // STEP-2 - get K-means by required counts
