@@ -1,134 +1,77 @@
-/*
- * Filename: Canvas.ts
- * FullPath: modules/projects/image.ts/src/canvas/Canvas.ts
- * Change date and time: 20.30.00_23.11.2026
- * FIND:wallpaper-boot
- * TAG:wallpaper-layout
- * Reason for changes: Stored wallpaper framing (scale/position) applies on cold boot and
- * non-canvas-layer hosts; layout sync helper for the interactive WallpaperComposer.
- */
-import { makeRAFCycle } from "@fest-lib/dom";
+/* modules/projects/image.ts/src/canvas/Canvas.ts */
+import { makeRAFCycle, getCorrectOrientation, orientationNumberMap, whenAnyScreenChanges } from "@fest-lib/dom";
 import { yieldToMain } from "@fest-lib/core";
-
-/**
- * Underlying app canvas layer.
- *
- * Hosts background/image surface under shell windows.
- *
- * WHY: Photo data-URLs often exceed `localStorage` (~5MB). `setItem` throws, was
- * swallowed, paint updated in-memory only — reload restored the previous URL.
- * INVARIANT: durable custom wallpapers live in IndexedDB; `localStorage` holds
- * either a short URL (`/assets/…`) or the {@link WALLPAPER_IDB_MARKER} pointer.
- * INVARIANT: `blob:` object URLs are session-only. Never persist them; never
- * pass a stored `blob:` to `fetch` / KMeans (`ERR_FILE_NOT_FOUND` after reload).
- */
-
-import {
-    getCorrectOrientation,
-    orientationNumberMap,
-    whenAnyScreenChanges
-} from "@fest-lib/dom";
-import {
-    applyThemeFromWallpaper,
-    restoreWallpaperThemeCache
-} from "../engine/WallpaperTheme.js";
+import { applyThemeFromWallpaper, restoreWallpaperThemeCache } from "../engine/WallpaperTheme.js";
 
 const WALLPAPER_STORAGE_KEY = "rs-wallpaper-image";
 const DEFAULT_WALLPAPER_URL = "/assets/wallpaper.jpg";
-/**
- * Stable same-origin URL for a custom photo.
- * INVARIANT: bytes live in Cache `cwsp-user-wallpaper`; SW `addRoutes` serves this
- * path from that cache before the worker starts, so the stock file is not requested.
- */
 export const USER_WALLPAPER_PATH = "/assets/user-wallpaper";
 export const USER_WALLPAPER_CACHE = "cwsp-user-wallpaper";
-/** Marker stored in localStorage when bytes live in IndexedDB. */
 export const WALLPAPER_IDB_MARKER = "idb:rs-wallpaper";
 const IDB_NAME = "cwsp-wallpaper-v1";
 const IDB_STORE = "blobs";
 const IDB_KEY = "current";
-/** Prefer IDB when payload is larger than this (or always for data:/blob:). */
 const LOCAL_STORAGE_SAFE_CHARS = 512_000;
+const APP_WALLPAPER_CANVAS_SELECTOR =
+    '[data-app-layer="canvas"] canvas[is="ui-canvas"], [data-app-layer="canvas"] canvas.ui-canvas';
 
 export type CanvasLayerState = {
     root: HTMLElement;
     canvas: HTMLCanvasElement;
     glow: HTMLDivElement;
-    /** Stop screen/orient listeners for this canvas. */
     disposeOrient?: () => void;
 };
 
 let liveObjectUrl: string | null = null;
-/** Bumped on revoke so an in-flight IDB restore cannot resurrect a dead object URL. */
 let wallpaperEpoch = 0;
 
 const currentOrientNumber = (): number =>
     orientationNumberMap?.[getCorrectOrientation()] ?? 0;
 
-const isIdbPointer = (pointer: string): boolean =>
-    pointer === WALLPAPER_IDB_MARKER || pointer.startsWith("idb:");
-
-/**
- * Stored pointer that cannot be painted as-is.
- *
- * INVARIANT: only INLINE payloads are judged here. A normal URL
- * (`/assets/wallpaper.jpg`, `https://…`) is perfectly paintable and must
- * NEVER be reported unusable — doing so made every cold boot fall back to the
- * bundled default and reset the user's wallpaper.
- *
- * - `blob:` — session-only, dead after reload.
- * - `data:` that is not an image — not paintable.
- * - `data:` longer than the localStorage budget — quota leftover.
- */
+const isIdbPointer = (pointer: string): boolean => pointer.startsWith("idb:");
 const isUnusableStoredUrl = (pointer: string): boolean =>
     /^blob:/i.test(pointer) ||
     (/^data:/i.test(pointer) && (!/^data:image\//i.test(pointer) || pointer.length > LOCAL_STORAGE_SAFE_CHARS));
+const isInlinePayload = (url: string): boolean => /^(data|blob):/i.test(url);
 
 const revokeLiveObjectUrl = (): void => {
     wallpaperEpoch += 1;
-    if (liveObjectUrl && liveObjectUrl.startsWith("blob:")) {
-        try {
-            URL.revokeObjectURL(liveObjectUrl);
-        } catch {
-            /* ignore */
-        }
+    if (liveObjectUrl) {
+        try { URL.revokeObjectURL(liveObjectUrl); } catch { /* ignore */ }
     }
     liveObjectUrl = null;
+    warmPromise = null;
 };
 
-/** Reuse this session's object URL so a second resolve cannot revoke mid-theme-fetch. */
 const adoptWallpaperBlob = (blob: Blob, epoch: number): string | null => {
-    if (epoch !== wallpaperEpoch) return liveObjectUrl;
-    if (liveObjectUrl) return liveObjectUrl;
-    liveObjectUrl = URL.createObjectURL(blob);
-    return liveObjectUrl;
+    if (epoch !== wallpaperEpoch) return null;
+    return liveObjectUrl ??= URL.createObjectURL(blob);
 };
 
-const openWallpaperDb = (): Promise<IDBDatabase> =>
-    new Promise((resolve, reject) => {
-        if (typeof indexedDB === "undefined") {
-            reject(new Error("indexedDB unavailable"));
-            return;
-        }
-        const req = indexedDB.open(IDB_NAME, 1);
-        req.onupgradeneeded = () => {
-            const db = req.result;
-            if (!db.objectStoreNames.contains(IDB_STORE)) {
-                db.createObjectStore(IDB_STORE);
-            }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error || new Error("IDB open failed"));
-    });
+const openWallpaperDb = (): Promise<IDBDatabase> => new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+        reject(new Error("indexedDB unavailable"));
+        return;
+    }
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IDB open failed"));
+});
 
-const idbPutWallpaper = async (blob: Blob): Promise<void> => {
+const writeWallpaperDb = async (blob?: Blob): Promise<void> => {
     const db = await openWallpaperDb();
     try {
         await new Promise<void>((resolve, reject) => {
             const tx = db.transaction(IDB_STORE, "readwrite");
-            tx.objectStore(IDB_STORE).put(blob, IDB_KEY);
+            const store = tx.objectStore(IDB_STORE);
             tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error || new Error("IDB put failed"));
+            tx.onerror = tx.onabort = () => reject(tx.error || new Error("IDB write failed"));
+            if (blob) store.put(blob, IDB_KEY);
+            else store.delete(IDB_KEY);
         });
     } finally {
         db.close();
@@ -141,11 +84,8 @@ const idbGetWallpaper = async (): Promise<Blob | null> => {
         return await new Promise<Blob | null>((resolve, reject) => {
             const tx = db.transaction(IDB_STORE, "readonly");
             const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
-            req.onsuccess = () => {
-                const v = req.result;
-                resolve(v instanceof Blob ? v : null);
-            };
-            req.onerror = () => reject(req.error || new Error("IDB get failed"));
+            req.onsuccess = () => resolve(req.result instanceof Blob ? req.result : null);
+            req.onerror = tx.onabort = () => reject(req.error || tx.error || new Error("IDB get failed"));
         });
     } finally {
         db.close();
@@ -153,57 +93,29 @@ const idbGetWallpaper = async (): Promise<Blob | null> => {
 };
 
 const cacheUserWallpaper = async (blob: Blob): Promise<void> => {
-    if (typeof caches === "undefined" || !(blob instanceof Blob) || blob.size <= 0) return;
+    if (typeof caches === "undefined" || blob.size <= 0) return;
     const cache = await caches.open(USER_WALLPAPER_CACHE);
-    const type = blob.type && blob.type.startsWith("image/") ? blob.type : "image/jpeg";
-    await cache.put(
-        new Request(USER_WALLPAPER_PATH),
-        new Response(blob, { headers: { "Content-Type": type } })
-    );
+    const type = blob.type.startsWith("image/") ? blob.type : "image/jpeg";
+    await cache.put(new Request(USER_WALLPAPER_PATH), new Response(blob, { headers: { "Content-Type": type } }));
 };
 
 const clearCachedUserWallpaper = async (): Promise<void> => {
     if (typeof caches === "undefined") return;
-    try {
-        const cache = await caches.open(USER_WALLPAPER_CACHE);
-        await cache.delete(new Request(USER_WALLPAPER_PATH));
-    } catch {
-        /* ignore */
-    }
-};
-
-const idbClearWallpaper = async (): Promise<void> => {
-    try {
-        const db = await openWallpaperDb();
-        try {
-            await new Promise<void>((resolve, reject) => {
-                const tx = db.transaction(IDB_STORE, "readwrite");
-                tx.objectStore(IDB_STORE).delete(IDB_KEY);
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error || new Error("IDB delete failed"));
-            });
-        } finally {
-            db.close();
-        }
-    } catch {
-        /* ignore */
-    }
+    const cache = await caches.open(USER_WALLPAPER_CACHE);
+    await cache.delete(new Request(USER_WALLPAPER_PATH));
 };
 
 const readStoragePointer = (): string => {
     try {
-        const value = localStorage.getItem(WALLPAPER_STORAGE_KEY);
-        return value && value.trim() ? value.trim() : DEFAULT_WALLPAPER_URL;
+        return localStorage.getItem(WALLPAPER_STORAGE_KEY)?.trim() || DEFAULT_WALLPAPER_URL;
     } catch {
         return DEFAULT_WALLPAPER_URL;
     }
 };
 
 const writeStoragePointer = (value: string): boolean => {
-    if (value.startsWith("blob:")) {
-        /* INVARIANT: blob: dies on reload — never persist as the pointer. */
-        return false;
-    }
+    // Object URLs are session-only. Persist the blob in IDB instead.
+    if (/^blob:/i.test(value)) return false;
     try {
         localStorage.setItem(WALLPAPER_STORAGE_KEY, value);
         return true;
@@ -212,77 +124,61 @@ const writeStoragePointer = (value: string): boolean => {
     }
 };
 
-const restoreWallpaperBlobUrl = async (): Promise<string | null> => {
-    if (liveObjectUrl) return liveObjectUrl;
-    const epoch = wallpaperEpoch;
+const processHostSkipsBundledWallpaper = (): boolean => {
     try {
-        const blob = await idbGetWallpaper();
-        if (!blob) return null;
-        return adoptWallpaperBlob(blob, epoch);
-    } catch (err) {
-        console.warn("[fest/image] wallpaper IDB restore failed", err);
-        return null;
+        const sku = String(document.documentElement?.dataset?.cwspSku || "").toLowerCase();
+        const host = String(globalThis.location?.hostname || "").toLowerCase();
+        return sku === "process" || ["process.u2re.space", "workcenter.u2re.space", "ai.u2re.space"].includes(host);
+    } catch {
+        return false;
     }
 };
 
-const isInlinePayload = (url: string): boolean =>
-    url.startsWith("data:") || url.startsWith("blob:");
-
-/**
- * Resolve the durable pointer to a paintable URL (may create a blob: object URL).
- * Callers that only need the pointer should use {@link getWallpaperStoragePointer}.
- */
 export const resolveAppWallpaperUrl = async (): Promise<string> => {
     if (liveObjectUrl) return liveObjectUrl;
     const pointer = readStoragePointer();
     if (isIdbPointer(pointer) || isUnusableStoredUrl(pointer)) {
-        const url = await restoreWallpaperBlobUrl();
-        if (url) {
-            if (!isIdbPointer(pointer)) writeStoragePointer(WALLPAPER_IDB_MARKER);
-            return url;
+        const epoch = wallpaperEpoch;
+        try {
+            const blob = await idbGetWallpaper();
+            if (epoch !== wallpaperEpoch) return resolveAppWallpaperUrl();
+            const url = blob ? adoptWallpaperBlob(blob, epoch) : null;
+            if (url) {
+                if (!isIdbPointer(pointer)) writeStoragePointer(WALLPAPER_IDB_MARKER);
+                return url;
+            }
+        } catch (err) {
+            if (epoch !== wallpaperEpoch) return resolveAppWallpaperUrl();
+            console.warn("[fest/image] wallpaper IDB restore failed", err);
         }
         return processHostSkipsBundledWallpaper() ? "" : DEFAULT_WALLPAPER_URL;
     }
-    if (processHostSkipsBundledWallpaper() && (!pointer || pointer === DEFAULT_WALLPAPER_URL)) {
-        return "";
-    }
-    return pointer || DEFAULT_WALLPAPER_URL;
+    return pointer === DEFAULT_WALLPAPER_URL && processHostSkipsBundledWallpaper() ? "" : pointer;
 };
+
+export const getWallpaperStoragePointer = (): string => readStoragePointer();
 
 type WarmedWallpaper = { url: string; blob: Blob };
 let warmPromise: Promise<WarmedWallpaper | null> | null = null;
 
-/**
- * PERF: start IDB/network wallpaper bytes during boot, before the shell canvas exists.
- * First Capacitor launch otherwise waits for CSS + custom-element setup before fetch.
- */
 export const warmAppWallpaper = (): Promise<WarmedWallpaper | null> => {
     if (warmPromise) return warmPromise;
+    const epoch = wallpaperEpoch;
     warmPromise = (async (): Promise<WarmedWallpaper | null> => {
         const pointer = readStoragePointer();
         if (isIdbPointer(pointer) || isUnusableStoredUrl(pointer)) {
             const blob = await idbGetWallpaper();
-            if (!blob) return null;
-            /* WHY: next navigation hits addRoutes / the early script without opening IDB. */
+            if (!blob || epoch !== wallpaperEpoch) return null;
             void cacheUserWallpaper(blob).catch(() => undefined);
-            const url = adoptWallpaperBlob(blob, wallpaperEpoch);
+            const url = adoptWallpaperBlob(blob, epoch);
             return url ? { url, blob } : null;
         }
-        const url = pointer || DEFAULT_WALLPAPER_URL;
-        if (!url || url === DEFAULT_WALLPAPER_URL) {
-            try {
-                const sku = String(document.documentElement?.dataset?.cwspSku || "").toLowerCase();
-                if (sku === "process") return null;
-            } catch {
-                return null;
-            }
-        }
-        if (!url) return null;
-        const rsp = await fetch(url, { cache: "force-cache", priority: "high" } as RequestInit);
+        if (pointer === DEFAULT_WALLPAPER_URL && processHostSkipsBundledWallpaper()) return null;
+        const rsp = await fetch(pointer, { cache: "force-cache", priority: "high" } as RequestInit);
         if (!rsp.ok) return null;
         const blob = await rsp.blob();
-        if (!blob.size || (blob.type && !blob.type.startsWith("image/"))) return null;
-        return { url, blob };
+        if (epoch !== wallpaperEpoch || !blob.size || (blob.type && !blob.type.startsWith("image/"))) return null;
+        return { url: pointer, blob };
     })().catch(() => null);
     return warmPromise;
 };
@@ -290,111 +186,84 @@ export const warmAppWallpaper = (): Promise<WarmedWallpaper | null> => {
 const warmedBlobFor = async (src: string): Promise<Blob | null> => {
     if (!warmPromise || !src) return null;
     const warm = await warmPromise;
-    if (!warm) return null;
-    if (warm.url === src || warm.url === src.split("#")[0]) return warm.blob;
-    return null;
+    return warm && (warm.url === src || warm.url === src.split("#")[0]) ? warm.blob : null;
 };
 
-/** Durable pointer currently stored (`/assets/…` or {@link WALLPAPER_IDB_MARKER}). */
-export const getWallpaperStoragePointer = (): string => readStoragePointer();
+const setOrientAttrs = (canvas: HTMLCanvasElement, n: number): void => {
+    const s = String(n);
+    if (canvas.getAttribute("data-orient") !== s) canvas.setAttribute("data-orient", s);
+    if (canvas.getAttribute("orient") !== s) canvas.setAttribute("orient", s);
+    canvas.style.setProperty("--orient", s);
+};
 
-/**
- * INVARIANT: `ui-canvas` cover-rotate reads `data-orient` (see Canvas.ts).
- * Keep attr + CSS var in lockstep with {@link fixOrientToScreen} / `orientRef`.
- */
 export const syncCanvasOrient = (canvas: HTMLCanvasElement): (() => void) => {
     const apply = (): void => {
         const n = currentOrientNumber();
-        const s = String(n);
-        if (canvas.getAttribute("data-orient") !== s) {
-            canvas.setAttribute("data-orient", s);
-        }
-        if (canvas.getAttribute("orient") !== s) {
-            canvas.setAttribute("orient", s);
-        }
-        canvas.style.setProperty("--orient", s);
-        (canvas as HTMLElement & { orient?: number }).orient = n;
+        setOrientAttrs(canvas, n);
+        (canvas as HTMLCanvasElement & { orient?: number }).orient = n;
     };
     apply();
     return whenAnyScreenChanges(apply);
 };
 
-/** Re-apply orient on every live wallpaper canvas (e.g. after late mount). */
 export const syncAppWallpaperOrient = (): void => {
-    const canvases = document.querySelectorAll<HTMLCanvasElement>(
-        '[data-app-layer="canvas"] canvas[is="ui-canvas"], [data-app-layer="canvas"] canvas.ui-canvas'
-    );
-    canvases.forEach((canvas) => {
-        const n = currentOrientNumber();
-        const s = String(n);
-        canvas.setAttribute("data-orient", s);
-        canvas.setAttribute("orient", s);
-        canvas.style.setProperty("--orient", s);
+    const n = currentOrientNumber();
+    document.querySelectorAll<HTMLCanvasElement>(APP_WALLPAPER_CANVAS_SELECTOR)
+        .forEach((canvas) => setOrientAttrs(canvas, n));
+};
+
+const paintWallpaperOnCanvases = (url: string): void => {
+    const n = currentOrientNumber();
+    document.querySelectorAll<HTMLCanvasElement>(APP_WALLPAPER_CANVAS_SELECTOR).forEach((canvas) => {
+        setOrientAttrs(canvas, n);
+        canvas.setAttribute("data-src", url);
     });
 };
 
-/** Re-resolve storage/IDB pointer and repaint — after HOME/back or WebView resume. */
 export const refreshAppWallpaperPaint = (): void => {
+    const epoch = wallpaperEpoch;
     void resolveAppWallpaperUrl().then((url) => {
-        syncAppWallpaperOrient();
-        paintWallpaperOnCanvases(url);
+        if (epoch === wallpaperEpoch) paintWallpaperOnCanvases(url);
     });
 };
 
-/** Tint the soft glow with the wallpaper primary (falls back to cool blue). */
 const syncGlowToTheme = (glow: HTMLElement): void => {
-    const primary =
-        getComputedStyle(document.documentElement).getPropertyValue("--color-primary").trim() ||
-        "#5b86eb";
-    /*glow.style.background =
-        `radial-gradient(circle at 15% 20%, color-mix(in oklab, ${primary} 45%, transparent) 0%, transparent 40%),` +
-        ` radial-gradient(circle at 75% 72%, color-mix(in oklab, ${primary} 35%, transparent) 0%, transparent 43%)`;*/
     glow.style.background = "none";
     glow.style.backgroundColor = "transparent";
 };
 
-const paintWallpaperOnCanvases = (paintUrl: string): void => {
-    const canvases = document.querySelectorAll<HTMLCanvasElement>(
-        '[data-app-layer="canvas"] canvas[is="ui-canvas"], [data-app-layer="canvas"] canvas.ui-canvas'
-    );
-    const orient = String(currentOrientNumber());
-    canvases.forEach((canvas) => {
-        canvas.setAttribute("data-src", paintUrl);
-        // WHY: src swap must not leave stale/missing orient (ui-canvas re-renders on both).
-        canvas.setAttribute("data-orient", orient);
-        canvas.setAttribute("orient", orient);
-        canvas.style.setProperty("--orient", orient);
-    });
+const applyWallpaperTheme = (source: Blob | string): void => {
+    void applyThemeFromWallpaper(source, { force: true }).then(() => {
+        document.querySelectorAll<HTMLElement>(".app-canvas__glow").forEach(syncGlowToTheme);
+    }).catch((err) => console.warn("[fest/image] wallpaper theme failed", err));
 };
 
-const dataUrlToBlob = async (dataUrl: string): Promise<Blob> => {
-    const res = await fetch(dataUrl);
-    return res.blob();
+const dispatchWallpaperChange = (pointer: string, url: string): void => {
+    try {
+        globalThis.dispatchEvent?.(new CustomEvent("cwsp-wallpaper-change", { detail: { pointer, url } }));
+    } catch { /* ignore */ }
 };
 
-/**
- * Persist + paint a wallpaper blob/File (preferred entry for file pickers).
- * Stores bytes in IndexedDB and the durable marker in localStorage.
- */
 export const setAppWallpaperFromBlob = async (blob: Blob): Promise<string> => {
     if (!(blob instanceof Blob) || blob.size <= 0) {
         setAppWallpaper(DEFAULT_WALLPAPER_URL);
         return DEFAULT_WALLPAPER_URL;
     }
     revokeLiveObjectUrl();
-    liveObjectUrl = URL.createObjectURL(blob);
-    paintWallpaperOnCanvases(liveObjectUrl);
-    /* WHY: pass Blob, not the object URL — revoke/re-resolve must not kill KMeans fetch. */
-    void applyThemeFromWallpaper(blob, { force: true }).then(() => {
-        document.querySelectorAll<HTMLElement>(".app-canvas__glow").forEach(syncGlowToTheme);
-    });
+    const epoch = wallpaperEpoch;
+    const url = liveObjectUrl = URL.createObjectURL(blob);
+    warmPromise = Promise.resolve({ url, blob });
+    paintWallpaperOnCanvases(url);
+    applyWallpaperTheme(blob);
+    let pointer = readStoragePointer();
     try {
-        await idbPutWallpaper(blob);
-        writeStoragePointer(WALLPAPER_IDB_MARKER);
-        void cacheUserWallpaper(blob).catch(() => undefined);
+        await writeWallpaperDb(blob);
+        if (epoch === wallpaperEpoch) {
+            if (writeStoragePointer(WALLPAPER_IDB_MARKER)) pointer = WALLPAPER_IDB_MARKER;
+            void cacheUserWallpaper(blob).catch(() => undefined);
+        }
     } catch (err) {
         console.warn("[fest/image] wallpaper IDB persist failed", err);
-        /* Last resort: try localStorage data URL (may still quota-fail). */
         try {
             const reader = new FileReader();
             const dataUrl = await new Promise<string>((resolve, reject) => {
@@ -402,184 +271,60 @@ export const setAppWallpaperFromBlob = async (blob: Blob): Promise<string> => {
                 reader.onerror = () => reject(reader.error || new Error("read failed"));
                 reader.readAsDataURL(blob);
             });
-            if (dataUrl && !writeStoragePointer(dataUrl)) {
-                console.warn("[fest/image] wallpaper localStorage persist also failed (quota?)");
+            if (epoch === wallpaperEpoch && dataUrl && !isUnusableStoredUrl(dataUrl)) {
+                if (writeStoragePointer(dataUrl)) pointer = dataUrl;
+                else console.warn("[fest/image] wallpaper localStorage persist failed");
             }
-        } catch {
-            /* ignore */
-        }
+        } catch { /* keep the current session wallpaper */ }
     }
-    try {
-        globalThis.dispatchEvent?.(
-            new CustomEvent("cwsp-wallpaper-change", {
-                detail: { pointer: WALLPAPER_IDB_MARKER, url: liveObjectUrl }
-            })
-        );
-    } catch {
-        /* ignore */
-    }
-    return liveObjectUrl;
+    if (epoch === wallpaperEpoch) dispatchWallpaperChange(pointer, url);
+    return liveObjectUrl ?? resolveAppWallpaperUrl();
 };
 
-export const initializeAppCanvasLayer = (container: HTMLElement): CanvasLayerState => {
-    const root = container;
-    root.replaceChildren();
-    /* INVARIANT: {@link setAppWallpaper} queries `[data-app-layer="canvas"] canvas[is="ui-canvas"]`. */
-    root.dataset.appLayer = "canvas";
-    root.style.position = "absolute";
-    root.style.inset = "0";
-    root.style.overflow = "hidden";
-    root.style.background = "none";
-    root.style.backgroundColor = "transparent";
-    //root.style.background = "radial-gradient(circle at 18% 12%, #1b2a45 0%, #0f1728 42%, #060910 100%)";
-
-    const glow = document.createElement("div");
-    glow.className = "app-canvas__glow";
-    glow.style.position = "absolute";
-    glow.style.inset = "0";
-    glow.style.pointerEvents = "none";
-    glow.style.opacity = "0";
-    glow.style.background = "none";
-    glow.style.backgroundColor = "transparent";
-    /*glow.style.background =
-        "radial-gradient(circle at 15% 20%, rgba(145,185,255,0.45) 0%, transparent 40%), radial-gradient(circle at 75% 72%, rgba(91,134,235,0.35) 0%, transparent 43%)";*/
-
-    const canvas = document.createElement("canvas", { is: "ui-canvas" }) as HTMLCanvasElement;
-    canvas.className = "app-canvas__image ui-canvas";
-    canvas.style.position = "absolute";
-    canvas.style.inset = "0";
-    canvas.style.pointerEvents = "none";
-    canvas.style.inlineSize = "min(100cqi, 100dvi)";
-    canvas.style.blockSize = "min(100cqb, 100dvb)";
-    canvas.style.maxInlineSize = "min(100cqi, 100dvi)";
-    canvas.style.maxBlockSize = "min(100cqb, 100dvb)";
-    canvas.style.opacity = "1";
-    canvas.style.mixBlendMode = "normal";
-    canvas.style.filter = "none";
-    canvas.style.backdropFilter = "none";
-    canvas.style.setProperty("dynamic-range-limit", "no-limit");
-    canvas.style.setProperty("color-space", getCurrentDisplayColorSpace() || "display-p3");
-    canvas.style.setProperty("background-color", "transparent", "important");
-    canvas.style.setProperty("opacity", "1", "important");
-    canvas.setAttribute("is", "ui-canvas");
-
-    // TODO: corrent orientation of poster...
-    const poster = document.createElement("img");
-    poster.className = "app-canvas__poster";
-    poster.alt = "";
-    poster.decoding = "async";
-    poster.setAttribute("fetchpriority", "high");
-    poster.draggable = false;
-    poster.style.position = "absolute";
-    poster.style.inset = "0";
-    poster.style.inlineSize = "min(100cqi, 100dvi)";
-    poster.style.blockSize = "min(100cqb, 100dvb)";
-    poster.style.objectFit = "cover";
-    poster.style.objectPosition = "center";
-    poster.style.pointerEvents = "none";
-    root.append(/*poster,*glow*/ canvas);
-    poster.addEventListener("load", () => {
-        try {
-            document.documentElement.removeAttribute("data-cwsp-wallpaper-poster");
-        } catch {
-            /* ignore */
-        }
-    }, { once: true });
-    poster.addEventListener("error", () => {
-        poster.style.display = "none";
-        /* Cache miss: keep the document photo (IDB blob) instead of a broken stock frame. */
-        if (poster.src.includes(USER_WALLPAPER_PATH)) poster.removeAttribute("src");
-    });
-
-    rememberMissingDefaultWallpaper();
-    const pointer = readStoragePointer();
-    /* WHY: an IDB photo must not cold-start the bundled file — that frame paints first. */
-    const coldUrl = isIdbPointer(pointer)
-        ? USER_WALLPAPER_PATH
-        : pointer.startsWith("data:") || pointer.startsWith("blob:")
-            ? ""
-            : pointer;
-    const warming = warmAppWallpaper();
-    if (coldUrl && !failedWallpaperSrc.has(coldUrl)) {
-        canvas.setAttribute("data-src", coldUrl);
-        /* WHY: <img> paints before ui-canvas has a 2d context (first Capacitor frame). */
-        poster.src = coldUrl;
+export const setAppWallpaper = (wallpaperUrl: string): void => {
+    const value = String(wallpaperUrl || "").trim() || DEFAULT_WALLPAPER_URL;
+    if (isInlinePayload(value) || value.length > LOCAL_STORAGE_SAFE_CHARS) {
+        void (async () => {
+            try {
+                const response = await fetch(value);
+                if (!response.ok) throw new Error(`Wallpaper HTTP ${response.status}`);
+                await setAppWallpaperFromBlob(await response.blob());
+            } catch (err) {
+                console.warn("[fest/image] setAppWallpaper inline persist failed", err);
+                const fallback = /^blob:/i.test(value) ? DEFAULT_WALLPAPER_URL : value;
+                paintWallpaperOnCanvases(fallback);
+                applyWallpaperTheme(fallback);
+            }
+        })();
+        return;
     }
-    void warming.then((warm) => {
-        if (!warm || !poster.isConnected) return;
-        if (warm.url.startsWith("blob:")) {
-            poster.src = warm.url;
-            canvas.setAttribute("data-src", warm.url);
-            return;
-        }
-        if (!poster.getAttribute("src")) poster.src = warm.url;
-    });
-    const disposeOrient = syncCanvasOrient(canvas);
-    /* WHY: paint the stored framing immediately (attrs, not the module cache) —
-     * the canvas re-renders on each attr change. */
-    applyWallpaperLayout(canvas, getAppWallpaperLayout());
-
-    /* Cold paint: restore last seeds, then re-extract from current wallpaper. */
-    restoreWallpaperThemeCache();
-    syncGlowToTheme(glow);
-
-    void (async () => {
-        const wallpaper = await resolveAppWallpaperUrl();
-        if (!wallpaper || failedWallpaperSrc.has(wallpaper)) {
-            syncGlowToTheme(glow);
-            return;
-        }
-        canvas.setAttribute("data-src", wallpaper);
-        if (poster.isConnected) poster.src = wallpaper;
-        syncCanvasOrient(canvas);
-        const themeSrc =
-            wallpaper.startsWith("blob:") ? (await idbGetWallpaper()) || wallpaper : wallpaper;
-        /* PERF: KMeans decode fights the first wallpaper paint. Seeds already restored. */
-        const extract = (): void => {
-            void applyThemeFromWallpaper(themeSrc).then(() => syncGlowToTheme(glow));
-        };
-        const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
-        if (typeof ric === "function") ric(extract, { timeout: 1200 });
-        else globalThis.setTimeout?.(extract, 320);
-    })();
-
-    return { root, canvas, glow, disposeOrient };
+    revokeLiveObjectUrl();
+    void writeWallpaperDb().catch(() => undefined);
+    void clearCachedUserWallpaper().catch(() => undefined);
+    if (!writeStoragePointer(value)) console.warn("[fest/image] wallpaper pointer write failed");
+    const url = value === DEFAULT_WALLPAPER_URL && processHostSkipsBundledWallpaper() ? "" : value;
+    paintWallpaperOnCanvases(url);
+    if (url) applyWallpaperTheme(url);
+    dispatchWallpaperChange(value, url);
 };
 
 const WALLPAPER_LAYOUT_KEY = "rs-wallpaper-layout";
-const APP_WALLPAPER_CANVAS_SELECTOR =
-    '[data-app-layer="canvas"] canvas[is="ui-canvas"], ' +
-    '[data-app-layer="canvas"] canvas.ui-canvas';
-
 export type WallpaperPosition = "start" | "center" | "end" | `${number}%`;
-
-export type WallpaperLayout = {
-    scale: number;
-    positionX: WallpaperPosition;
-    positionY: WallpaperPosition;
-};
+export type WallpaperLayout = { scale: number; positionX: WallpaperPosition; positionY: WallpaperPosition };
 
 const normalizeWallpaperScale = (raw: unknown): number => {
-    const value = typeof raw === "number"
-        ? raw
-        : typeof raw === "string"
-            ? Number(raw.trim().toLowerCase().replace(/x$/, ""))
-            : NaN;
-
-    return Number.isFinite(value) && value > 0 ? value : 1;
+    const n = typeof raw === "number" ? raw : typeof raw === "string"
+        ? Number(raw.trim().toLowerCase().replace(/x$/, "")) : NaN;
+    return Number.isFinite(n) && n > 0 ? n : 1;
 };
 
 const normalizeWallpaperPosition = (raw: unknown): WallpaperPosition => {
     const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
     if (value === "start" || value === "center" || value === "end") return value;
-
     if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)%$/.test(value)) {
         const percent = Number(value.slice(0, -1));
-        if (Number.isFinite(percent)) {
-            return `${Math.max(0, Math.min(100, percent))}%`;
-        }
+        if (Number.isFinite(percent)) return `${Math.max(0, Math.min(100, percent))}%`;
     }
-
     return "center";
 };
 
@@ -591,659 +336,539 @@ const wallpaperPositionRatio = (raw: string | null): number => {
     return Number(position.slice(0, -1)) / 100;
 };
 
-const normalizeWallpaperLayout = (
-    layout?: Partial<WallpaperLayout> | null
-): WallpaperLayout => ({
-    scale: normalizeWallpaperScale(layout?.scale || 1),
-    positionX: normalizeWallpaperPosition(layout?.positionX ?? "center"),
-    positionY: normalizeWallpaperPosition(layout?.positionY ?? "center")
+const normalizeWallpaperLayout = (layout?: Partial<WallpaperLayout> | null): WallpaperLayout => ({
+    scale: normalizeWallpaperScale(layout?.scale),
+    positionX: normalizeWallpaperPosition(layout?.positionX),
+    positionY: normalizeWallpaperPosition(layout?.positionY)
 });
 
 let sessionWallpaperLayout: WallpaperLayout | undefined;
-
-/**
- * Cached `scale` / `position-x` / `position-y` fallbacks for `ui-canvas` hosts that
- * never receive explicit layout attrs (SpeedDial backdrop, window-frame canvases).
- * INVARIANT: written only by {@link readStoredWallpaperLayout} /
- * {@link syncWallpaperLayoutAttrs} — keep in lockstep with `rs-wallpaper-layout`
- * in localStorage (single writer: {@link setAppWallpaperLayout}).
- */
-let defaultWallpaperLayoutAttrs: { scale: string; "position-x": string; "position-y": string } = {
-    scale: "1",
-    "position-x": "center",
-    "position-y": "center"
-};
-
-const readStoredWallpaperLayout = (): void => {
-    try {
-        const raw = JSON.parse(localStorage.getItem(WALLPAPER_LAYOUT_KEY) ?? "null");
-        if (!raw || typeof raw !== "object") return;
-        defaultWallpaperLayoutAttrs = {
-            scale: String(normalizeWallpaperScale((raw as any).scale)),
-            "position-x": normalizeWallpaperPosition((raw as any).positionX ?? "center"),
-            "position-y": normalizeWallpaperPosition((raw as any).positionY ?? "center")
-        };
-    } catch {
-        /* keep defaults */
-    }
-};
-
-/** Push the current layout to the attr cache and every live app-canvas. */
-export const syncWallpaperLayoutAttrs = (): void => {
-    const layout = getAppWallpaperLayout();
-    defaultWallpaperLayoutAttrs = {
-        scale: String(layout.scale),
-        "position-x": layout.positionX,
-        "position-y": layout.positionY
-    };
-    if (typeof document === "undefined") return;
-    document
-        .querySelectorAll<HTMLCanvasElement>(APP_WALLPAPER_CANVAS_SELECTOR)
-        .forEach((canvas) => applyWallpaperLayout(canvas, layout));
-};
-
-/* WHY: the stored framing must be known before any canvas paints (cold boot). */
-readStoredWallpaperLayout();
-
 export const getAppWallpaperLayout = (): WallpaperLayout => {
     if (sessionWallpaperLayout) return { ...sessionWallpaperLayout };
     try {
-        return normalizeWallpaperLayout(
-            JSON.parse(localStorage.getItem(WALLPAPER_LAYOUT_KEY) ?? "null")
-        );
+        return normalizeWallpaperLayout(JSON.parse(localStorage.getItem(WALLPAPER_LAYOUT_KEY) ?? "null"));
     } catch {
         return normalizeWallpaperLayout();
     }
 };
 
-const applyWallpaperLayout = (
-    canvas: HTMLCanvasElement,
-    layout: WallpaperLayout
-): void => {
-    canvas.setAttribute("scale", String(layout.scale));
-    canvas.setAttribute("position-x", layout.positionX);
-    canvas.setAttribute("position-y", layout.positionY);
+const wallpaperLayoutAttrs = (layout: WallpaperLayout) => ({
+    scale: String(layout.scale), "position-x": layout.positionX, "position-y": layout.positionY
+});
+
+let defaultWallpaperLayoutAttrs = wallpaperLayoutAttrs(getAppWallpaperLayout());
+const applyWallpaperLayout = (canvas: HTMLCanvasElement, layout: WallpaperLayout): void => {
+    for (const [name, value] of Object.entries(wallpaperLayoutAttrs(layout))) {
+        if (canvas.getAttribute(name) !== value) canvas.setAttribute(name, value);
+    }
+};
+
+export const syncWallpaperLayoutAttrs = (): void => {
+    const layout = getAppWallpaperLayout();
+    defaultWallpaperLayoutAttrs = wallpaperLayoutAttrs(layout);
+    if (typeof document === "undefined") return;
+    document.querySelectorAll<HTMLCanvasElement>(APP_WALLPAPER_CANVAS_SELECTOR)
+        .forEach((canvas) => applyWallpaperLayout(canvas, layout));
 };
 
 export const setAppWallpaperLayout = (patch: Partial<WallpaperLayout>): void => {
     const layout = normalizeWallpaperLayout({ ...getAppWallpaperLayout(), ...patch });
     sessionWallpaperLayout = layout;
-
-    try {
-        localStorage.setItem(WALLPAPER_LAYOUT_KEY, JSON.stringify(layout));
-    } catch {
-        // Настройки продолжат работать в текущей сессии.
-    }
-
+    try { localStorage.setItem(WALLPAPER_LAYOUT_KEY, JSON.stringify(layout)); } catch { /* session-only */ }
     syncWallpaperLayoutAttrs();
 };
 
-/**
- * Set wallpaper from a URL. Short asset paths stay in localStorage; `data:` / `blob:` /
- * oversized payloads are persisted to IndexedDB with {@link WALLPAPER_IDB_MARKER}.
- */
-export const setAppWallpaper = (wallpaperUrl: string): void => {
-    const value = String(wallpaperUrl || "").trim() || DEFAULT_WALLPAPER_URL;
-
-    if (isInlinePayload(value) || value.length > LOCAL_STORAGE_SAFE_CHARS) {
-        void (async () => {
-            try {
-                const blob = value.startsWith("blob:")
-                    ? await (await fetch(value)).blob()
-                    : await dataUrlToBlob(value);
-                await setAppWallpaperFromBlob(blob);
-            } catch (err) {
-                console.warn("[fest/image] setAppWallpaper inline persist failed", err);
-                /* Dead/foreign blob: must not be fetched for paint or KMeans. */
-                const fallback = value.startsWith("blob:") ? DEFAULT_WALLPAPER_URL : value;
-                paintWallpaperOnCanvases(fallback);
-                void applyThemeFromWallpaper(fallback, { force: true }).then(() => {
-                    document.querySelectorAll<HTMLElement>(".app-canvas__glow").forEach(syncGlowToTheme);
-                });
-            }
-        })();
-        return;
-    }
-
-    void idbClearWallpaper();
-    void clearCachedUserWallpaper();
-    revokeLiveObjectUrl();
-    if (!writeStoragePointer(value)) {
-        console.warn("[fest/image] wallpaper pointer write failed");
-    }
-    paintWallpaperOnCanvases(value);
-    void applyThemeFromWallpaper(value, { force: true }).then(() => {
-        document.querySelectorAll<HTMLElement>(".app-canvas__glow").forEach(syncGlowToTheme);
-    });
-    try {
-        globalThis.dispatchEvent?.(
-            new CustomEvent("cwsp-wallpaper-change", { detail: { pointer: value, url: value } })
-        );
-    } catch {
-        /* ignore */
-    }
-};
-
-//
+// Shared caches used by other canvas integrations.
 const blobImageSymbol = Symbol.for("image.canvas.blob");
-globalThis[blobImageSymbol] ??= new WeakMap();
-export const blobImageMap = globalThis[blobImageSymbol];
-
-//
 const delayedSymbol = Symbol.for("image.canvas.delayed");
-globalThis[delayedSymbol] ??= new Map<number, Function | null>([]);
-export const delayed = globalThis[delayedSymbol];
-
-//
 const schedulerSymbol = Symbol.for("image.canvas.scheduler");
-globalThis[schedulerSymbol] ??= makeRAFCycle();
-export const schedulerRf = globalThis[schedulerSymbol];
-
-//
 const failedWallpaperSrcSymbol = Symbol.for("image.canvas.failedWallpaperSrc");
-globalThis[failedWallpaperSrcSymbol] ??= new Set<string>();
-export const failedWallpaperSrc = globalThis[failedWallpaperSrcSymbol];
+const bindCacheSymbol = Symbol.for("image.canvas.bindCache");
+const shared = globalThis as typeof globalThis & Record<symbol, unknown>;
+export const blobImageMap = (shared[blobImageSymbol] ??= new WeakMap()) as WeakMap<object, Promise<ImageBitmap>>;
+export const delayed = (shared[delayedSymbol] ??= new Map()) as Map<number, Function | null>;
+export const schedulerRf = (shared[schedulerSymbol] ??= makeRAFCycle()) as ReturnType<typeof makeRAFCycle>;
+export const failedWallpaperSrc = (shared[failedWallpaperSrcSymbol] ??= new Set()) as Set<string>;
+export const bindCache = (shared[bindCacheSymbol] ??= new WeakMap()) as WeakMap<object, Function>;
 
-/** Process PWA does not ship `/assets/wallpaper.jpg` — skip the 404 + decode loop. */
-const processHostSkipsBundledWallpaper = (): boolean => {
-    try {
-        const sku = String(document.documentElement?.dataset?.cwspSku || "").toLowerCase();
-        if (sku === "process") return true;
-        const host = String(globalThis.location?.hostname || "").toLowerCase();
-        return host === "process.u2re.space" || host === "workcenter.u2re.space" || host === "ai.u2re.space";
-    } catch {
-        return false;
-    }
-};
+export const initializeAppCanvasLayer = (
+    container: HTMLElement,
+    { visualViewport = true }: { visualViewport?: boolean } = {}
+): CanvasLayerState => {
+    const root = container;
+    const doc = root.ownerDocument;
+    root.replaceChildren();
+    root.dataset.appLayer = "canvas";
+    Object.assign(root.style, { position: "absolute", inset: "0", overflow: "hidden", background: "none", backgroundColor: "transparent" });
 
-const rememberMissingDefaultWallpaper = (): void => {
+    const glow = doc.createElement("div");
+    glow.className = "app-canvas__glow";
+    Object.assign(glow.style, { position: "absolute", inset: "0", pointerEvents: "none", opacity: "0" });
+    syncGlowToTheme(glow);
+
+    const canvas = doc.createElement("canvas", { is: "ui-canvas" });
+    canvas.className = "app-canvas__image ui-canvas";
+    if (visualViewport) canvas.setAttribute("data-visual-viewport", "");
+    Object.assign(canvas.style, {
+        position: "absolute", inset: "0", pointerEvents: "none",
+        inlineSize: "min(100cqi, 100dvi)", blockSize: "min(100cqb, 100dvb)",
+        maxInlineSize: "min(100cqi, 100dvi)", maxBlockSize: "min(100cqb, 100dvb)",
+        opacity: "1", mixBlendMode: "normal", filter: "none", backdropFilter: "none"
+    });
+    canvas.style.setProperty("dynamic-range-limit", "no-limit");
+    canvas.style.setProperty("color-space", getCurrentDisplayColorSpace(doc.defaultView));
+    canvas.style.setProperty("background-color", "transparent", "important");
+    canvas.style.setProperty("opacity", "1", "important");
+    canvas.setAttribute("is", "ui-canvas");
+
     if (processHostSkipsBundledWallpaper()) failedWallpaperSrc.add(DEFAULT_WALLPAPER_URL);
+    const pointer = readStoragePointer();
+    const coldUrl = isIdbPointer(pointer) ? USER_WALLPAPER_PATH : isInlinePayload(pointer) ? "" : pointer;
+    const epoch = wallpaperEpoch;
+    const warming = warmAppWallpaper();
+    applyWallpaperLayout(canvas, getAppWallpaperLayout());
+    const disposeOrient = syncCanvasOrient(canvas);
+    if (coldUrl && !failedWallpaperSrc.has(coldUrl)) canvas.setAttribute("data-src", coldUrl);
+    root.append(canvas);
+    restoreWallpaperThemeCache();
+
+    void (async () => {
+        // Prefer the warmed blob for an IDB wallpaper, without reloading the bundled photo.
+        const wallpaper = await resolveAppWallpaperUrl();
+        if (epoch !== wallpaperEpoch || !root.contains(canvas) || !wallpaper || failedWallpaperSrc.has(wallpaper)) return;
+        if (canvas.getAttribute("data-src") !== wallpaper) canvas.setAttribute("data-src", wallpaper);
+        const warm = wallpaper.startsWith("blob:") ? await warming : null;
+        const source = wallpaper.startsWith("blob:") ? (warm?.url === wallpaper ? warm.blob : await idbGetWallpaper().catch(() => null)) || wallpaper : wallpaper;
+        const extract = (): void => {
+            if (epoch !== wallpaperEpoch || !canvas.isConnected) return;
+            void applyThemeFromWallpaper(source).then(() => syncGlowToTheme(glow))
+                .catch((err) => console.warn("[fest/image] wallpaper theme restore failed", err));
+        };
+        const win = doc.defaultView;
+        if (typeof win?.requestIdleCallback === "function") win.requestIdleCallback(extract, { timeout: 1200 });
+        else globalThis.setTimeout(extract, 320);
+    })();
+
+    return { root, canvas, glow, disposeOrient };
 };
 
-//
-const getImgWidth = (img)=>{
-    return img?.naturalWidth || img?.width || 1;
+type DimensionalImage = { naturalWidth?: number; naturalHeight?: number; width?: number; height?: number };
+const getImgWidth = (img: DimensionalImage): number => img.naturalWidth || img.width || 1;
+const getImgHeight = (img: DimensionalImage): number => img.naturalHeight || img.height || 1;
+const HALF_PI = Math.PI / 2;
+
+export const callByFrame = (pointerId: number, cb: Function | null): void => { delayed.set(pointerId, cb); };
+export const cover = (ctx: CanvasRenderingContext2D, img: DimensionalImage, scale = 1, port: number, orient = 0): void => {
+    const { width, height } = ctx.canvas;
+    ctx.translate(Math.round(width / 2), Math.round(height / 2));
+    ctx.rotate(Math.round((-orient || 0) + (1 - port)) * HALF_PI);
+    ctx.translate(Math.round(-(getImgWidth(img) / 2) * scale), Math.round(-(getImgHeight(img) / 2) * scale));
+};
+
+function getCurrentDisplayColorSpace(win?: Window | null): "rec2020" | "display-p3" | "srgb" {
+    if (win?.matchMedia("(color-gamut: rec2020)").matches) return "rec2020";
+    if (win?.matchMedia("(color-gamut: p3)").matches) return "display-p3";
+    return "srgb";
 }
 
-//
-const getImgHeight = (img)=>{
-    return img?.naturalHeight || img?.height || 1;
-}
-
-function getCurrentDisplayColorSpace() {
-    if (window.matchMedia('(color-gamut: rec2020)').matches) {
-        return 'rec2020';
-    } else if (window.matchMedia('(color-gamut: p3)').matches) {
-        return 'display-p3';
-    } else if (window.matchMedia('(color-gamut: srgb)').matches) {
-        return 'srgb';
-    }
-    return 'srgb'; // Fallback standard
-}
-
-/**
- * WHY: Chromium often rejects `rec2100-hlg` / `rec2100-pq` as PredefinedColorSpace.
- * A bare throw aborts ui-canvas init (no ctx, no ResizeObserver) → blank wallpaper.
- * INVARIANT: always return a usable 2d context when the browser allows any.
- */
 const create2dContext = (canvas: HTMLCanvasElement): CanvasRenderingContext2D | null => {
-    const colorSpace = getCurrentDisplayColorSpace() || "display-p3";
-    const base: CanvasRenderingContext2DSettings = {
-        alpha: true,
-        desynchronized: true,
-        powerPreference: "high-performance",
-        preserveDrawingBuffer: true,
-        colorSpace, colorType: "float16", pixelFormat: "rgba-float16"
-    };
-    
-    const native =
-        typeof document !== "undefined" &&
-        document.documentElement?.dataset?.cwspNativeShell === "capacitor";
-
+    const opts = {
+        alpha: true, desynchronized: true, powerPreference: "high-performance", preserveDrawingBuffer: true,
+        colorSpace: getCurrentDisplayColorSpace(canvas.ownerDocument.defaultView),
+        colorType: "float16", pixelFormat: "rgba-float16"
+    } as CanvasRenderingContext2DSettings;
     try {
-        return canvas.getContext("2d", base);
+        return canvas.getContext("2d", opts) ?? canvas.getContext("2d");
     } catch {
         return canvas.getContext("2d");
     }
 };
 
-//
-const HALF_PI = 1.5707963267948966192313216916397514420985846996876;
-
-//
-export const callByFrame = (pointerId, cb)=>{ delayed.set(pointerId, cb); }
-export const cover = (ctx, img, scale = 1, port, orient = 0) => {
-    const canvas = ctx.canvas;
-    ctx.translate(Math.round(canvas.width / 2), Math.round(canvas.height / 2));
-    ctx.rotate(Math.round((-orient || 0) + (1 - port)) * HALF_PI);
-    ctx.translate(Math.round(-(getImgWidth(img) / 2) * scale), Math.round(-(getImgHeight(img) / 2) * scale));
-};
-
-//
-/** WHY: `instanceof` against a missing global throws ReferenceError — a WebView
- *  without OffscreenCanvas/Image would abort the decode and mark the wallpaper
- *  as failed (blank canvas). Probe the constructors instead. */
-const isDecodableSource = (blob: any): boolean => {
-    if (!blob) return false;
-    const ctor = (globalThis as any);
-    if (typeof Blob === "function" && blob instanceof Blob) return true;
-    if (typeof File === "function" && blob instanceof File) return true;
-    if (typeof OffscreenCanvas === "function" && blob instanceof OffscreenCanvas) return true;
-    if (typeof ImageBitmap === "function" && blob instanceof ImageBitmap) return true;
-    if (typeof Image === "function" && blob instanceof Image) return true;
-    return typeof blob === "object";
-};
-
-//
-export const createImageBitmapCache = (blob)=>{
-    if (!blobImageMap.has(blob) && isDecodableSource(blob)) {
-        // WHY: do not cache a rejected promise forever — first decode race would stick.
-        const edge = (() => {
+export const createImageBitmapCache = (source: ImageBitmapSource): Promise<ImageBitmap> => {
+    const cached = blobImageMap.get(source);
+    if (cached) return cached;
+    const pending = (async () => {
+        if (typeof Blob === "function" && source instanceof Blob && source.size > 180_000) {
             const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
             const css = Math.max(globalThis.screen?.width || 0, globalThis.screen?.height || 0, 800);
-            return Math.round(Math.max(16, css * dpr));
-        })();
-        const pending = (async () => {
-            if (typeof Blob === "function" && blob instanceof Blob && blob.size > 180_000) {
-                try {
-                    return await createImageBitmap(blob, {
-                        resizeWidth: edge,
-                        resizeQuality: "high"
-                    });
-                } catch {
-                    /* older WebView: full decode */
-                }
-            }
-            return createImageBitmap(blob);
-        })().catch((err) => {
-            blobImageMap.delete(blob);
-            throw err;
-        });
-        blobImageMap.set(blob, pending);
-    }
-    return blobImageMap.get(blob);
-}
+            try {
+                return await createImageBitmap(source, { resizeWidth: Math.round(css * dpr), resizeQuality: "high" });
+            } catch { /* older WebView: full decode */ }
+        }
+        return createImageBitmap(source);
+    })().catch((err) => {
+        blobImageMap.delete(source);
+        throw err;
+    });
+    blobImageMap.set(source, pending);
+    return pending;
+};
 
-//
-const bindCacheSymbol = Symbol.for("image.canvas.bindCache");
-globalThis[bindCacheSymbol] ??= new WeakMap();
-export const bindCache = globalThis[bindCacheSymbol];
+// Viewport canvases retain full source resolution instead of pre-downsampling.
+const viewportBitmapCache = new WeakMap<Blob, Promise<ImageBitmap>>();
+const getViewportBitmap = (blob: Blob): Promise<ImageBitmap> => {
+    const cached = viewportBitmapCache.get(blob);
+    if (cached) return cached;
+    const pending = createImageBitmap(blob).catch((err) => {
+        viewportBitmapCache.delete(blob);
+        throw err;
+    });
+    viewportBitmapCache.set(blob, pending);
+    return pending;
+};
 
-/**
- * WHY: `WeakMap.set` returns the map, not the value — `get() ?? set() ?? bind()` used to
- * schedule the WeakMap itself on the first paint (blank wallpaper until a later #render).
- * INVARIANT: the cache is keyed per ELEMENT — `$renderPass` lives on the prototype, so a
- * function-keyed cache would hand the second canvas the FIRST canvas's context and the
- * visible one would stay blank.
- */
-const bindCached = (cb, ctx) => {
-    const cached = bindCache.get(ctx);
+const bindCached = (cb: Function, target: object): Function => {
+    const cached = bindCache.get(target);
     if (typeof cached === "function") return cached;
-    const bound = cb.bind(ctx);
-    bindCache.set(ctx, bound);
+    const bound = cb.bind(target);
+    bindCache.set(target, bound);
     return bound;
 };
 
-//
-const rafYield = ()=>{
-    // WHY: the canvas paint must land on the next frame; `yieldToMain` gives
-    // the browser a chance to paint, and the rAF promise is the fallback for a
-    // platform without a Scheduler. Both must settle — the race picks the first.
-    return Promise.race([
-        yieldToMain(),
-        new Promise((rv)=> requestAnimationFrame(rv))
-    ]);
-}
+const rafYield = (win: Window) => Promise.race([
+    yieldToMain(), new Promise<number>((resolve) => win.requestAnimationFrame(resolve))
+]);
 
-//
+type VisualCanvasFrame = {
+    left: number; top: number; width: number; height: number;
+    layoutWidth: number; layoutHeight: number; pixelsWide: number; pixelsHigh: number;
+};
+type SourceKey = string | Blob;
+
 let UICanvas: any = null;
-if (typeof HTMLCanvasElement != "undefined") {
+if (typeof HTMLCanvasElement !== "undefined") {
     UICanvas = class UICanvas extends HTMLCanvasElement {
-        /* COMPAT: `fixOrientToScreen` / hosts may set `orient`; SpeedDial / Canvas-2 use `data-orient`. */
-        static observedAttributes = [
-            "data-src", "data-orient", "orient", "scale", "position-x", "position-y"
-        ];
+        static observedAttributes = ["data-src", "data-orient", "orient", "scale", "position-x", "position-y"];
 
-        //
         ctx: CanvasRenderingContext2D | null = null;
         image: ImageBitmap | null = null;
         #size: [number, number] = [1, 1];
-        #loading: string | Blob | File = "";
-        #ready: string | Blob | File = "";
+        #loading: SourceKey = "";
+        #ready: SourceKey = "";
+        #request = 0;
+        #pending: string | null = null;
+        #initialized = false;
+        #renderQueued = false;
+        #visualFrame: VisualCanvasFrame | null = null;
+        #stopVisualViewport?: () => void;
+        #stopSizeObserver?: () => void;
 
-        //
-        get #orient() {
-            const raw = this.getAttribute("data-orient") ?? this.getAttribute("orient") ?? "0";
-            const n = Number.parseInt(raw, 10) || currentOrientNumber();
+        #viewport(win = this.ownerDocument.defaultView): VisualViewport | null {
+            return this.hasAttribute("data-visual-viewport") ? win?.visualViewport ?? null : null;
+        }
+
+        get #orient(): number {
+            const raw = this.getAttribute("data-orient") ?? this.getAttribute("orient");
+            const n = raw == null ? NaN : Number.parseInt(raw, 10);
             return Number.isFinite(n) ? n : currentOrientNumber();
         }
-        set #orient(value: number) {
-            const s = String(value ?? currentOrientNumber());
-            this.setAttribute("data-orient", s);
-            this.setAttribute("orient", s);
+
+        #trackVisualViewport(win: Window, viewport: VisualViewport): void {
+            if (this.#stopVisualViewport) return;
+            const style = this.style;
+            // The layout viewport must be the containing block of this fixed layer.
+            // Placing it under a transformed ancestor changes that coordinate system.
+            const properties = ["position", "inset", "left", "top", "right", "bottom", "width", "height",
+                "max-width", "max-height", "inline-size", "block-size", "max-inline-size", "max-block-size", "object-fit"];
+            const previous = properties.map((name) => [name, style.getPropertyValue(name), style.getPropertyPriority(name)]);
+            for (const name of properties) style.removeProperty(name);
+            style.position = "fixed";
+            style.right = style.bottom = "auto";
+            style.maxWidth = style.maxHeight = "none";
+            style.objectFit = "fill";
+
+            let raf: number | null = null;
+            const update = (): void => {
+                raf = null;
+                if (!this.isConnected) return;
+                const { width, height, offsetLeft: left, offsetTop: top, scale } = viewport;
+                const root = this.ownerDocument.documentElement;
+                const layoutWidth = root.clientWidth || win.innerWidth;
+                const layoutHeight = root.clientHeight || win.innerHeight;
+                if (![width, height, layoutWidth, layoutHeight, scale].every((n) => Number.isFinite(n) && n > 0)
+                    || !Number.isFinite(left) || !Number.isFinite(top)) return;
+                // The CSS box already accounts for pinch zoom; only boost pixel density.
+                const density = Math.min((win.devicePixelRatio || 1) * scale,
+                    4096 / Math.max(width, height), Math.sqrt(4_194_304 / (width * height)));
+                this.#visualFrame = {
+                    left, top, width, height, layoutWidth, layoutHeight,
+                    pixelsWide: Math.max(1, Math.floor(width * density)),
+                    pixelsHigh: Math.max(1, Math.floor(height * density))
+                };
+                style.left = `${left}px`;
+                style.top = `${top}px`;
+                style.width = `${width}px`;
+                style.height = `${height}px`;
+                this.$renderPass();
+            };
+            const schedule = (): void => {
+                if (raf === null) raf = win.requestAnimationFrame(update);
+            };
+            viewport.addEventListener("resize", schedule);
+            viewport.addEventListener("scroll", schedule);
+            win.addEventListener("resize", schedule);
+            win.addEventListener("scroll", schedule, { passive: true });
+            this.#stopVisualViewport = () => {
+                viewport.removeEventListener("resize", schedule);
+                viewport.removeEventListener("scroll", schedule);
+                win.removeEventListener("resize", schedule);
+                win.removeEventListener("scroll", schedule);
+                if (raf !== null) win.cancelAnimationFrame(raf);
+                for (const name of properties) style.removeProperty(name);
+                for (const [name, value, priority] of previous) {
+                    if (value) style.setProperty(name, value, priority);
+                }
+                this.#visualFrame = null;
+                this.#stopVisualViewport = undefined;
+            };
+            update();
         }
 
+        #trackElementSize(win: Window): void {
+            if (this.#stopSizeObserver) return;
+            const measure = (): void => {
+                if (!this.isConnected) return;
+                const parent = this.parentElement;
+                const cssZoom = (this as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom || 1;
+                const dpr = win.devicePixelRatio || 1;
+                const screenWidth = Math.min(win.screen.width, win.screen.availWidth || win.screen.width) || 1;
+                const screenHeight = Math.min(win.screen.height, win.screen.availHeight || win.screen.height) || 1;
+                this.#size = [
+                    Math.min(Math.min(this.clientWidth || parent?.clientWidth || 1, parent?.clientWidth || 1) * cssZoom, screenWidth) * dpr,
+                    Math.min(Math.min(this.clientHeight || parent?.clientHeight || 1, parent?.clientHeight || 1) * cssZoom, screenHeight) * dpr
+                ];
+                setOrientAttrs(this, currentOrientNumber());
+                this.#render();
+            };
+            let observer: ResizeObserver | undefined;
+            try {
+                observer = new ResizeObserver((entries) => {
+                    if (!this.isConnected) return;
+                    const entry = entries[entries.length - 1];
+                    if (!entry) return;
+                    const deviceBox = entry.devicePixelContentBoxSize?.[0];
+                    const box = deviceBox ?? entry.contentBoxSize?.[0];
+                    const dpr = deviceBox ? 1 : (win.devicePixelRatio || 1);
+                    this.#size = [
+                        Math.max(1, (box?.inlineSize ?? entry.contentRect.width) * dpr),
+                        Math.max(1, (box?.blockSize ?? entry.contentRect.height) * dpr)
+                    ];
+                    setOrientAttrs(this, currentOrientNumber());
+                    this.#render();
+                });
+                try { observer.observe(this, { box: "device-pixel-content-box" }); }
+                catch { observer.observe(this); }
+            } catch (err) {
+                console.warn("[ui-canvas] ResizeObserver unavailable:", err);
+            }
+            win.addEventListener("resize", measure);
+            const raf = win.requestAnimationFrame(measure);
+            this.#stopSizeObserver = () => {
+                observer?.disconnect();
+                win.removeEventListener("resize", measure);
+                win.cancelAnimationFrame(raf);
+                this.#stopSizeObserver = undefined;
+            };
+            measure();
+        }
 
-        attributeChangedCallback(
-            name: string,
-            oldValue: string | null,
-            newValue: string | null
-        ): void {
+        attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void {
+            if (oldValue === newValue) return;
             if (name === "data-src") {
-                this.#preload(newValue);
+                if (this.isConnected) void this.#preload(newValue);
                 return;
             }
-
-            if (oldValue !== newValue) this.#render(this.#ready);
+            this.#render();
         }
 
-        //
-        #initialized = false;
-        #initialize() {
-            const canvas = this as HTMLCanvasElement;
-            const parent = this.parentNode as HTMLElement;
-
-            //
-            const fixSize = () => {
-                const old = this.#size;
-                try { this.#orient = currentOrientNumber(); } catch (e) { };
-                this.#size = [ // @ts-ignore
-                    Math.min(Math.min(Math.max(this.clientWidth || parent?.clientWidth || 1, 1), parent?.clientWidth || 1) * (this.currentCSSZoom || 1), Math.min(screen?.width, globalThis?.screen?.availWidth || screen?.width) || 1) * (devicePixelRatio || 1), // @ts-ignore
-                    Math.min(Math.min(Math.max(this.clientHeight || parent?.clientHeight || 1, 1), parent?.clientHeight || 1) * (this.currentCSSZoom || 1), Math.min(screen?.height, globalThis?.screen?.availHeight || screen?.height) || 1) * (devicePixelRatio || 1)
-                ];
-
-                //
-                if (old?.[0] != this.#size[0] || old?.[1] != this.#size[1]) {
-                    this.#render(this.#ready);
-                }
-            }
-
-            //
-            try {
-                //
+        #initialize(): void {
+            const win = this.ownerDocument.defaultView;
+            if (!win || !this.isConnected) return;
+            if (!this.#initialized) {
                 this.inert = true;
-                this.style.objectFit = "cover";
-                this.style.objectPosition = "center";
-                if (!this.classList.contains("u-canvas")) this.classList.add("u-canvas");
-                if (!this.classList.contains("u2-canvas")) this.classList.add("u2-canvas");
-                if (!this.classList.contains("ui-canvas")) this.classList.add("ui-canvas");
-
-
-                //
-                this.style.setProperty("inline-size", "min(100cqi, 100dvi)");
-                this.style.setProperty("block-size", "min(100cqb, 100dvb)");
-                this.style.setProperty("max-inline-size", "min(100cqi, 100dvi)");
-                this.style.setProperty("max-block-size", "min(100cqb, 100dvb)");
+                this.classList.add("u-canvas", "u2-canvas", "ui-canvas");
+                Object.assign(this.style, {
+                    objectFit: "cover", objectPosition: "center", inlineSize: "min(100cqi, 100dvi)",
+                    blockSize: "min(100cqb, 100dvb)", maxInlineSize: "min(100cqi, 100dvi)",
+                    maxBlockSize: "min(100cqb, 100dvb)", filter: "none", backdropFilter: "none",
+                    mixBlendMode: "normal", backgroundBlendMode: "normal", isolation: "isolate"
+                });
                 this.style.setProperty("dynamic-range-limit", "no-limit");
-                this.style.setProperty("color-space", getCurrentDisplayColorSpace() || "display-p3");
+                this.style.setProperty("color-space", getCurrentDisplayColorSpace(win));
                 this.style.setProperty("background-color", "transparent", "important");
                 this.style.setProperty("opacity", "1", "important");
                 this.style.setProperty("image-rendering", "auto", "important");
-                this.style.setProperty("filter", "none");
-                this.style.setProperty("backdrop-filter", "none");
-                this.style.setProperty("mix-blend-mode", "normal");
-                this.style.setProperty("background-blend-mode", "normal");
-                this.style.setProperty("isolation", "isolate");
-            } catch (e) {
-
-            }
-
-            try {
-                this.#orient = currentOrientNumber();
-            } catch (e) {
-
-            }
-
-            //
-            if (!this.#initialized) {
-                /* WHY: measure on the NEXT frame — at synchronous connectedCallback the
-                 * stylesheet/layout is not applied yet, clientWidth reads 0 and the
-                 * canvas would stay a 1px dot until the next orient/resize trigger.
-                 * (Pre-6aca6a8 behavior deferred the whole init through rafYield.) */
-                rafYield?.()?.then?.(() => {
-                    if (!this.isConnected) return;
-                    fixSize();
-                });
-                this.#size = [ // @ts-ignore
-                    Math.min(Math.min(Math.max(this.clientWidth || parent?.clientWidth || 1, 1), parent?.clientWidth || 1) * (this.currentCSSZoom || 1), Math.min(screen?.width, globalThis?.screen?.availWidth || screen?.width) || 1) * (devicePixelRatio || 1), // @ts-ignore
-                    Math.min(Math.min(Math.max(this.clientHeight || parent?.clientHeight || 1, 1), parent?.clientHeight || 1) * (this.currentCSSZoom || 1), Math.min(screen?.height, globalThis?.screen?.availHeight || screen?.height) || 1) * (devicePixelRatio || 1)
-                ];
-
-                //
-                this.ctx = create2dContext(canvas);
+                this.ctx = create2dContext(this);
+                type Hdr = { configureHighDynamicRange?: (options: { mode: string }) => void };
                 try {
-                    this.ctx?.configureHighDynamicRange?.({ mode: "extended" });
-                    canvas?.configureHighDynamicRange?.({ mode: "extended" });
-                } catch {
-                    /* HDR optional */
-                }
-
-                //
-                fixSize();
-
-                //
-                /* COMPAT: a missing/failing ResizeObserver must not abort the rest
-                 * of the init — otherwise the canvas keeps a 1px box and the
-                 * wallpaper stays invisible with no error in the console. */
-                try {
-                    new ResizeObserver((entries) => {
-                        for (const entry of entries) {
-                            /* COMPAT: devicePixelContentBoxSize is missing on older WebViews —
-                             * without a fallback #size never recovers and the wallpaper paints
-                             * only after the next screen-orientation trigger. */
-                            const box = entry?.devicePixelContentBoxSize?.[0]
-                                ?? entry?.contentBoxSize?.[0];
-                            if (box) {
-                                const old = this.#size;
-                                const dpr = entry?.devicePixelContentBoxSize?.[0] ? 1 : (devicePixelRatio || 1);
-                                this.#size = [ // @ts-ignore
-                                    Math.max(box.inlineSize * dpr || this.width, 1),
-                                    Math.max(box.blockSize * dpr || this.height, 1)
-                                ];
-                                this.#orient = currentOrientNumber();
-                                if (old?.[0] != this.#size[0] || old?.[1] != this.#size[1]) {
-                                    this.#render(this.#ready);
-                                }
-                            }
-                        }
-                    }).observe(this, { box: "device-pixel-content-box" });
-                } catch (err) {
-                    console.warn("[ui-canvas] ResizeObserver unavailable:", err);
-                }
-
-                // WHY: data-src / connectedCallback may have finished preload before ctx existed.
+                    (this.ctx as Hdr | null)?.configureHighDynamicRange?.({ mode: "extended" });
+                    (this as Hdr).configureHighDynamicRange?.({ mode: "extended" });
+                } catch { /* HDR optional */ }
                 this.#initialized = true;
             }
-
-            this.#preload(this.#loading = this.dataset.src || this.#loading);
-            // WHY: late connect after orient attr was set before CE upgrade — force one paint pass.
-            this.#orient = currentOrientNumber();
-            if (this.image) this.#render(this.#ready);
+            setOrientAttrs(this, currentOrientNumber());
+            const viewport = this.#viewport(win);
+            if (viewport) this.#trackVisualViewport(win, viewport);
+            else this.#trackElementSize(win);
+            if (this.hasAttribute("data-src")) void this.#preload(this.getAttribute("data-src"));
+            this.#render();
         }
 
-        //
-        adoptedCallback() {
+        connectedCallback(): void { this.#initialize(); }
+        adoptedCallback(): void {
+            this.#stopVisualViewport?.();
+            this.#stopSizeObserver?.();
             this.#initialize();
-            if (this.image) this.#render(this.#ready || this.#loading);
+        }
+        disconnectedCallback(): void {
+            this.#stopVisualViewport?.();
+            this.#stopSizeObserver?.();
         }
 
-        //
-        connectedCallback() {
-            this.#initialize();
-            if (this.image) this.#render(this.#ready || this.#loading);
-        }
-
-        //
-        constructor() {
-            super();
-        }
-
-        //
-        async $useImageAsSource(blob, ready?: any | null) {
-            ready ||= this.#loading;
-            const img = (typeof ImageBitmap === "function" && blob instanceof ImageBitmap) ? blob : (await createImageBitmapCache(blob).catch(console.warn.bind(console)));
-            if (img && ready == this.#loading) { this.image = img; this.#render(ready); }
-            return blob;
-        }
-
-        //
-        $renderPass(whatIsReady?: File | Blob | string) {
-            const canvas = this, ctx = this.ctx, img = this.image;
-            /* WHY: `whatIsReady` must be the payload id, not the rafYield resolution
-             * value (rAF resolves with a timestamp number → the guard below would
-             * reject the pass and the canvas would stay blank). */
-            if (img && ctx && (whatIsReady == null || whatIsReady == this.#loading || whatIsReady == this.#ready)) {
-                if (whatIsReady) { this.#ready = whatIsReady; };
-                if (this.width != this.#size[0]) { this.width = this.#size[0]; };
-                if (this.height != this.#size[1]) { this.height = this.#size[1]; };
-                this.style.aspectRatio = `${this.width || 1} / ${this.height || 1}`;
-                //this.style.containIntrinsicInlineSize = `${this.width  || 1}px`;
-                //this.style.containIntrinsicBlockSize  = `${this.height || 1}px`;
-
-                //
-                const ox = (((this.#orient ?? currentOrientNumber()) || 0) % 2);
-                /*const scale = Math.max(
-                    canvas[["height", "width"][ox]] / (port ? getImgHeight(img) : getImgWidth(img)),
-                    canvas[["width", "height"][ox]] / (port ? getImgWidth(img) : getImgHeight(img))
-                );*/
-
-                //
-                const imgWidth = getImgWidth(img);
-                const imgHeight = getImgHeight(img);
-                const port = imgWidth <= imgHeight ? 1 : 0;
-                const turns = Math.round(1 - port - (this.#orient ?? currentOrientNumber()));
-                const swapsAxes = Math.abs(turns % 2) === 1;
-
-                const rotatedWidth = swapsAxes ? imgHeight : imgWidth;
-                const rotatedHeight = swapsAxes ? imgWidth : imgHeight;
-                const coverScale = Math.max(
-                    canvas.width / rotatedWidth,
-                    canvas.height / rotatedHeight
-                );
-                /* WHY: SpeedDial / window-frame hosts paint plain `ui-canvas` without layout
-                 * attrs; the stored framing must still apply (Canvas-layer canvases get
-                 * explicit attrs via {@link applyWallpaperLayout}, others fall back here). */
-                const layoutAttr = (name: "scale" | "position-x" | "position-y"): string | null =>
-                    this.getAttribute(name) ?? defaultWallpaperLayoutAttrs[name];
-
-                const scale = coverScale * normalizeWallpaperScale(layoutAttr("scale"));
-
-                const drawWidth  = imgWidth  * scale;
-                const drawHeight = imgHeight * scale;
-                if (!Number.isFinite(drawWidth) || !Number.isFinite(drawHeight)) return;
-
-                const boundsWidth = swapsAxes ? drawHeight : drawWidth;
-                const boundsHeight = swapsAxes ? drawWidth : drawHeight;
-                const x = wallpaperPositionRatio(layoutAttr("position-x"));
-                const y = wallpaperPositionRatio(layoutAttr("position-y"));
-
-                // Процент применяется к разнице между размером канваса и изображения,
-                // как у CSS object-position, а не к ширине или высоте самого канваса.
-                const left = (canvas.width - boundsWidth) * x;
-                const top = (canvas.height - boundsHeight) * y;
-
-                ctx.save();
-                try {
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
-                    ctx.translate(left + boundsWidth / 2, top + boundsHeight / 2);
-                    ctx.rotate(turns * HALF_PI);
-                    ctx.imageSmoothingEnabled = true;
-                    ctx.imageSmoothingQuality = "high";
-                    ctx.drawImage(img, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
-                } finally {
-                    ctx.restore();
+        async $useImageAsSource(source: ImageBitmapSource, ready: SourceKey | null = null): Promise<ImageBitmapSource> {
+            const key = ready || this.#loading;
+            if (key !== this.#loading) return source;
+            const request = this.#request;
+            try {
+                const img = typeof ImageBitmap === "function" && source instanceof ImageBitmap
+                    ? source
+                    : await (this.#viewport() && typeof Blob === "function" && source instanceof Blob
+                        ? getViewportBitmap(source) : createImageBitmapCache(source));
+                if (request === this.#request && key === this.#loading) {
+                    this.image = img;
+                    this.#ready = key;
+                    this.#render();
                 }
+            } catch (err) {
+                console.warn("[ui-canvas] wallpaper decode failed", err);
+            }
+            return source;
+        }
+
+        $renderPass(whatIsReady?: SourceKey): void {
+            const { ctx, image: img } = this;
+            if (!ctx || !img || (whatIsReady != null && whatIsReady !== this.#ready && whatIsReady !== this.#loading)) return;
+            const frame = this.#visualFrame;
+            const targetWidth = frame?.pixelsWide ?? Math.max(1, Math.floor(this.#size[0]));
+            const targetHeight = frame?.pixelsHigh ?? Math.max(1, Math.floor(this.#size[1]));
+            if (this.width !== targetWidth) this.width = targetWidth;
+            if (this.height !== targetHeight) this.height = targetHeight;
+            if (!frame) this.style.aspectRatio = `${this.width} / ${this.height}`;
+
+            const layoutWidth = frame?.layoutWidth ?? this.width;
+            const layoutHeight = frame?.layoutHeight ?? this.height;
+            const imgWidth = getImgWidth(img), imgHeight = getImgHeight(img);
+            const port = imgWidth <= imgHeight ? 1 : 0;
+            const turns = Math.round(1 - port - this.#orient);
+            const swapsAxes = Math.abs(turns % 2) === 1;
+            const rotatedWidth = swapsAxes ? imgHeight : imgWidth;
+            const rotatedHeight = swapsAxes ? imgWidth : imgHeight;
+            const coverScale = Math.max(layoutWidth / rotatedWidth, layoutHeight / rotatedHeight);
+            const attr = (name: keyof typeof defaultWallpaperLayoutAttrs): string =>
+                this.getAttribute(name) ?? defaultWallpaperLayoutAttrs[name];
+            const scale = coverScale * normalizeWallpaperScale(attr("scale"));
+            const drawWidth = imgWidth * scale, drawHeight = imgHeight * scale;
+            if (!Number.isFinite(drawWidth) || !Number.isFinite(drawHeight)) return;
+
+            const boundsWidth = swapsAxes ? drawHeight : drawWidth;
+            const boundsHeight = swapsAxes ? drawWidth : drawHeight;
+            // Like CSS object-position, offsets are a percentage of the leftover space.
+            const left = (layoutWidth - boundsWidth) * wallpaperPositionRatio(attr("position-x"));
+            const top = (layoutHeight - boundsHeight) * wallpaperPositionRatio(attr("position-y"));
+            ctx.save();
+            try {
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.clearRect(0, 0, this.width, this.height);
+                if (frame) {
+                    const sx = this.width / frame.width, sy = this.height / frame.height;
+                    // Layout viewport CSS coordinates → visible backing-store pixels.
+                    ctx.setTransform(sx, 0, 0, sy, -frame.left * sx, -frame.top * sy);
+                }
+                ctx.translate(left + boundsWidth / 2, top + boundsHeight / 2);
+                ctx.rotate(turns * HALF_PI);
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = "high";
+                ctx.drawImage(img, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
+            } finally {
+                ctx.restore();
             }
         }
 
-        //
-        #preload(src) {
-            const ready = src || this.#loading;
-            this.#loading = ready;
-            if (!ready || typeof ready !== "string") return Promise.resolve();
-            if (failedWallpaperSrc.has(ready)) return Promise.resolve();
-            if (ready.startsWith("data:") && !/^data:image\//i.test(ready)) {
-                failedWallpaperSrc.add(ready);
-                return Promise.resolve();
+        async #preload(src: string | null): Promise<void> {
+            const key = src || "";
+            if (!key) {
+                this.#request++;
+                this.#loading = this.#ready = "";
+                this.#pending = null;
+                this.image = null;
+                if (this.ctx) {
+                    this.ctx.save();
+                    try {
+                        this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+                        this.ctx.clearRect(0, 0, this.width, this.height);
+                    } finally { this.ctx.restore(); }
+                }
+                return;
             }
-            const warmed = warmedBlobFor(ready);
-            return warmed.then((blob) => {
-                if (blob && ready === this.#loading) {
-                    return this.$useImageAsSource(blob, ready)?.catch?.(() => {
-                        failedWallpaperSrc.add(ready);
-                    });
+            if (key === this.#loading && (key === this.#pending || (key === this.#ready && this.image))) return;
+            const request = ++this.#request;
+            this.#loading = key;
+            this.#pending = null;
+            if (failedWallpaperSrc.has(key)) return;
+            if (/^data:/i.test(key) && !/^data:image\//i.test(key)) {
+                failedWallpaperSrc.add(key);
+                return;
+            }
+            this.#pending = key;
+            try {
+                let blob = await warmedBlobFor(key);
+                if (request !== this.#request) return;
+                if (!blob) {
+                    const rsp = await fetch(key, { cache: "force-cache", mode: "same-origin", priority: "high" } as RequestInit);
+                    if (request !== this.#request) return;
+                    if (!rsp.ok) throw new Error(`Wallpaper HTTP ${rsp.status}`);
+                    blob = await rsp.blob();
                 }
-                return fetch(ready, {
-                    cache: "force-cache",
-                    mode: "same-origin",
-                    priority: "high"
-                } as RequestInit)?.then?.(async (rsp) => {
-                if (!rsp.ok) {
-                    failedWallpaperSrc.add(ready);
-                    return;
-                }
-                const blob = await rsp.blob();
-                if (!blob?.size || (blob.type && !blob.type.startsWith("image/"))) {
-                    failedWallpaperSrc.add(ready);
-                    return;
-                }
-                return this.$useImageAsSource(blob, ready)?.catch?.(() => {
-                    failedWallpaperSrc.add(ready);
-                });
-            })?.catch?.(() => {
-                failedWallpaperSrc.add(ready);
-            });
-            });
-        }
-        #render(whatIsReady?: File | Blob | string) {
-            const ctx = this.ctx, img = this.image;
-            /* WHY: pass the payload id explicitly — `.then(fn)` would forward the
-             * rafYield resolution value (rAF timestamp) as `whatIsReady`. */
-            if (img && ctx && (whatIsReady == null || whatIsReady == this.#loading || whatIsReady == this.#ready)) {
-                rafYield?.()?.then?.(() => bindCached(this.$renderPass, this)(whatIsReady));
+                if (request !== this.#request) return;
+                if (!blob.size || (blob.type && !blob.type.startsWith("image/"))) throw new Error("Invalid wallpaper image");
+                await this.$useImageAsSource(blob, key);
+            } catch {
+                if (request === this.#request) failedWallpaperSrc.add(key);
+            } finally {
+                if (request === this.#request) this.#pending = null;
             }
         }
-    }
+
+        #render(): void {
+            const win = this.ownerDocument.defaultView;
+            if (!win || !this.ctx || !this.image || this.#renderQueued || !this.isConnected) return;
+            this.#renderQueued = true;
+            const render = (): void => {
+                this.#renderQueued = false;
+                if (this.isConnected) bindCached(this.$renderPass, this)();
+            };
+            void rafYield(win).then(render, render);
+        }
+    };
 } else {
     UICanvas = class UICanvas {
-        constructor() { }
-        $renderPass(whatIsReady?: File | Blob | string) { }
-        $useImageAsSource(blob, ready?: any | null) { return blob; }
-        #preload(src) { return Promise.resolve(); }
-        #render(whatIsReady?: File | Blob | string) { }
-        #orient: number = currentOrientNumber();
-        #loading: string | Blob | File = "";
-        #ready: string | Blob | File = "";
-        #size: [number, number] = [1, 1];
         ctx: CanvasRenderingContext2D | null = null;
         image: ImageBitmap | null = null;
-    }
+        $renderPass(_whatIsReady?: SourceKey): void { }
+        $useImageAsSource<T>(source: T, _ready?: SourceKey | null): T { return source; }
+    };
 }
 
-//
 export { UICanvas };
 export default UICanvas;
 
-/*
- * Register the `ui-canvas` customized built-in.
- *
- * COMPAT: `customElements.define` throws `NotSupportedError` when the tag is
- * already taken — by another copy of this module, or by another framework
- * that owns the same tag. Registering must never break the host page, and it
- * must never REPLACE an existing definition (that would break the other
- * owner's behaviour).
- *
- * INVARIANT: the first registration wins; a foreign definition is left intact.
- */
 const registerUiCanvas = (): void => {
-    const registry = (globalThis as { customElements?: CustomElementRegistry }).customElements;
+    const registry = globalThis.customElements;
     if (!registry || typeof registry.define !== "function") return;
     try {
-        if (typeof registry.get === "function" && registry.get("ui-canvas")) return;
-        registry.define("ui-canvas", UICanvas as unknown as CustomElementConstructor, { extends: "canvas" });
-    } catch {
-        /* Tag already taken by another owner — keep theirs. */
-    }
+        if (registry.get?.("ui-canvas")) return;
+        registry.define("ui-canvas", UICanvas as CustomElementConstructor, { extends: "canvas" });
+    } catch { /* An existing owner or unsupported customized built-in: leave it alone. */ }
 };
 
 registerUiCanvas();
