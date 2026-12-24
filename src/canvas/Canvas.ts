@@ -399,18 +399,18 @@ export const initializeAppCanvasLayer = (
     const doc = root.ownerDocument;
     root.replaceChildren();
     root.dataset.appLayer = "canvas";
-    Object.assign(root.style, { position: "absolute", inset: "0", overflow: "hidden", background: "none", backgroundColor: "transparent" });
+    Object.assign(root.style, { position: "fixed", inset: "auto", insetInline: "0px", insetBlockStart: "0px", overflow: "hidden", background: "none", backgroundColor: "transparent" });
 
     const glow = doc.createElement("div");
     glow.className = "app-canvas__glow";
-    Object.assign(glow.style, { position: "absolute", inset: "0", pointerEvents: "none", opacity: "0" });
+    Object.assign(glow.style, { position: "fixed", inset: "auto", insetInline: "0px", insetBlockStart: "0px", pointerEvents: "none", opacity: "0" });
     syncGlowToTheme(glow);
 
     const canvas = doc.createElement("canvas", { is: "ui-canvas" });
     canvas.className = "app-canvas__image ui-canvas";
     if (visualViewport) canvas.setAttribute("data-visual-viewport", "");
     Object.assign(canvas.style, {
-        position: "absolute", inset: "0", pointerEvents: "none",
+        position: "fixed", inset: "0", pointerEvents: "none",
         inlineSize: "min(100cqi, 100dvi)", blockSize: "min(100cqb, 100dvb)",
         maxInlineSize: "min(100cqi, 100dvi)", maxBlockSize: "min(100cqb, 100dvb)",
         opacity: "1", mixBlendMode: "normal", filter: "none", backdropFilter: "none"
@@ -573,9 +573,10 @@ if (typeof HTMLCanvasElement !== "undefined") {
             const previous = properties.map((name) => [name, style.getPropertyValue(name), style.getPropertyPriority(name)]);
             for (const name of properties) style.removeProperty(name);
             style.position = "fixed";
-            style.right = style.bottom = "auto";
+            style.insetBlockEnd = "auto";
             style.maxWidth = style.maxHeight = "none";
-            style.objectFit = "fill";
+            style.objectPosition = "center";
+            style.objectFit = "cover";
 
             let raf: number | null = null;
             const update = (): void => {
@@ -595,10 +596,18 @@ if (typeof HTMLCanvasElement !== "undefined") {
                     pixelsWide: Math.max(1, Math.floor(width * density)),
                     pixelsHigh: Math.max(1, Math.floor(height * density))
                 };
-                style.left = `${left}px`;
-                style.top = `${top}px`;
-                style.width = `${width}px`;
-                style.height = `${height}px`;
+
+                const screenWidth = Math.min(win.screen.width, win.screen.availWidth || win.screen.width) || 1;
+                const screenHeight = Math.min(win.screen.height, win.screen.availHeight || win.screen.height) || 1;
+
+                //style.insetInlineStart = `${left}px`;
+                //style.insetBlockStart = `${top}px`;
+                //style.inlineSize = `${Math.min(width, screenWidth)}px`;
+                //style.blockSize = `${Math.min(height, screenHeight)}px`;
+
+                style.transform = `translate(${left}px, ${top}px) scale(${1 / scale})`;
+                style.transformOrigin = "0px 0px";
+
                 this.$renderPass();
             };
             const schedule = (): void => {
