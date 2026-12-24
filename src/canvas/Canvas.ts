@@ -589,7 +589,7 @@ if (typeof HTMLCanvasElement !== "undefined") {
                     || !Number.isFinite(left) || !Number.isFinite(top)) return;
                 // The CSS box already accounts for pinch zoom; only boost pixel density.
                 const density = Math.min((win.devicePixelRatio || 1) * scale,
-                    4096 / Math.max(width, height), Math.sqrt(4_194_304 / (width * height)));
+                    4096 / (Math.max(width, height, 1) || 1), Math.sqrt(4_194_304 / Math.max(width * height, 1)));
                 this.#visualFrame = {
                     left, top, width, height, layoutWidth, layoutHeight,
                     pixelsWide: Math.max(1, Math.floor(width * density)),
@@ -753,7 +753,7 @@ if (typeof HTMLCanvasElement !== "undefined") {
             const targetHeight = frame?.pixelsHigh ?? Math.max(1, Math.floor(this.#size[1]));
             if (this.width !== targetWidth) this.width = targetWidth;
             if (this.height !== targetHeight) this.height = targetHeight;
-            if (!frame) this.style.aspectRatio = `${this.width} / ${this.height}`;
+            if (!frame) this.style.aspectRatio = `${this.width || 1} / ${this.height || 1}`;
 
             const layoutWidth = frame?.layoutWidth ?? this.width;
             const layoutHeight = frame?.layoutHeight ?? this.height;
@@ -763,7 +763,7 @@ if (typeof HTMLCanvasElement !== "undefined") {
             const swapsAxes = Math.abs(turns % 2) === 1;
             const rotatedWidth = swapsAxes ? imgHeight : imgWidth;
             const rotatedHeight = swapsAxes ? imgWidth : imgHeight;
-            const coverScale = Math.max(layoutWidth / rotatedWidth, layoutHeight / rotatedHeight);
+            const coverScale = Math.max(layoutWidth / Math.max(rotatedWidth, 1), layoutHeight / Math.max(rotatedHeight, 1));
             const attr = (name: keyof typeof defaultWallpaperLayoutAttrs): string =>
                 this.getAttribute(name) ?? defaultWallpaperLayoutAttrs[name];
             const scale = coverScale * normalizeWallpaperScale(attr("scale"));
@@ -780,7 +780,7 @@ if (typeof HTMLCanvasElement !== "undefined") {
                 ctx.setTransform(1, 0, 0, 1, 0, 0);
                 ctx.clearRect(0, 0, this.width, this.height);
                 if (frame) {
-                    const sx = this.width / frame.width, sy = this.height / frame.height;
+                    const sx = this.width / Math.max(frame.width, 1), sy = this.height / Math.max(frame.height, 1);
                     // Layout viewport CSS coordinates → visible backing-store pixels.
                     ctx.setTransform(sx, 0, 0, sy, -frame.left * sx, -frame.top * sy);
                 }
