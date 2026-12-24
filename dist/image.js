@@ -2836,7 +2836,7 @@ typeof HTMLCanvasElement < "u" ? Rt = class extends HTMLCanvasElement {
         M,
         m
       ].every((x) => Number.isFinite(x) && x > 0) || !Number.isFinite(d) || !Number.isFinite(v)) return;
-      const w = Math.min((t.devicePixelRatio || 1) * m, 4096 / Math.max(h, u), Math.sqrt(4194304 / (h * u)));
+      const w = Math.min((t.devicePixelRatio || 1) * m, 4096 / (Math.max(h, u, 1) || 1), Math.sqrt(4194304 / Math.max(h * u, 1)));
       this.#c = {
         left: d,
         top: v,
@@ -2948,14 +2948,14 @@ typeof HTMLCanvasElement < "u" ? Rt = class extends HTMLCanvasElement {
     const { ctx: r, image: a } = this;
     if (!r || !a || t != null && t !== this.#l && t !== this.#t) return;
     const i = this.#c, n = i?.pixelsWide ?? Math.max(1, Math.floor(this.#o[0])), o = i?.pixelsHigh ?? Math.max(1, Math.floor(this.#o[1]));
-    this.width !== n && (this.width = n), this.height !== o && (this.height = o), i || (this.style.aspectRatio = `${this.width} / ${this.height}`);
-    const l = i?.layoutWidth ?? this.width, s = i?.layoutHeight ?? this.height, h = Aa(a), u = Ca(a), d = Math.round(1 - (h <= u ? 1 : 0) - this.#v), v = Math.abs(d % 2) === 1, m = v ? u : h, b = v ? h : u, y = Math.max(l / m, s / b), M = (T) => this.getAttribute(T) ?? $a[T], w = y * Sa(M("scale")), x = h * w, $ = u * w;
+    this.width !== n && (this.width = n), this.height !== o && (this.height = o), i || (this.style.aspectRatio = `${this.width || 1} / ${this.height || 1}`);
+    const l = i?.layoutWidth ?? this.width, s = i?.layoutHeight ?? this.height, h = Aa(a), u = Ca(a), d = Math.round(1 - (h <= u ? 1 : 0) - this.#v), v = Math.abs(d % 2) === 1, m = v ? u : h, b = v ? h : u, y = Math.max(l / Math.max(m, 1), s / Math.max(b, 1)), M = (T) => this.getAttribute(T) ?? $a[T], w = y * Sa(M("scale")), x = h * w, $ = u * w;
     if (!Number.isFinite(x) || !Number.isFinite($)) return;
     const R = v ? $ : x, H = v ? x : $, j = (l - R) * Nr(M("position-x")), X = (s - H) * Nr(M("position-y"));
     r.save();
     try {
       if (r.setTransform(1, 0, 0, 1, 0, 0), r.clearRect(0, 0, this.width, this.height), i) {
-        const T = this.width / i.width, O = this.height / i.height;
+        const T = this.width / Math.max(i.width, 1), O = this.height / Math.max(i.height, 1);
         r.setTransform(T, 0, 0, O, -i.left * T, -i.top * O);
       }
       r.translate(j + R / 2, X + H / 2), r.rotate(d * Ea), r.imageSmoothingEnabled = !0, r.imageSmoothingQuality = "high", r.drawImage(a, -x / 2, -$ / 2, x, $);
