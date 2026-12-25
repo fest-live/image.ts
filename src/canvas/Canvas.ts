@@ -37,6 +37,11 @@ const APP_WALLPAPER_CANVAS_SELECTOR =
     '[data-app-layer="canvas"] canvas[is="ui-canvas"], ' +
     '[data-app-layer="canvas"] canvas.ui-canvas';
 
+/** Layout attrs also reach minimal-shell's standalone backdrop canvas. */
+const WALLPAPER_LAYOUT_CANVAS_SELECTOR =
+    APP_WALLPAPER_CANVAS_SELECTOR +
+    ', canvas[slot="backdrop"][is="ui-canvas"]';
+
 // Защитные ограничения. Если они срабатывают, в консоли будет предупреждение.
 // Увеличение значений повышает расход памяти.
 const MAX_CANVAS_DIMENSION = 4096;
@@ -69,6 +74,8 @@ export type WallpaperLayout = {
     scale: number;
     positionX: WallpaperPosition;
     positionY: WallpaperPosition;
+    /** Emulates Android's launcher wallpaper zoom (canvas gets `android-scaled`). */
+    androidScaled: boolean;
 };
 
 type WarmedWallpaper = {
@@ -821,7 +828,8 @@ const normalizeWallpaperLayout = (
 ): WallpaperLayout => ({
     scale: normalizeWallpaperScale(layout?.scale),
     positionX: normalizeWallpaperPosition(layout?.positionX),
-    positionY: normalizeWallpaperPosition(layout?.positionY)
+    positionY: normalizeWallpaperPosition(layout?.positionY),
+    androidScaled: Boolean(layout?.androidScaled)
 });
 
 export const getAppWallpaperLayout = (): WallpaperLayout => {
@@ -846,8 +854,11 @@ const wallpaperLayoutAttrs = (layout: WallpaperLayout) => ({
     "position-y": layout.positionY
 });
 
+const initialWallpaperLayout = getAppWallpaperLayout();
 let defaultWallpaperLayoutAttrs =
-    wallpaperLayoutAttrs(getAppWallpaperLayout());
+    wallpaperLayoutAttrs(initialWallpaperLayout);
+let defaultWallpaperAndroidScaled =
+    initialWallpaperLayout.androidScaled;
 
 const applyWallpaperLayout = (
     canvas: HTMLCanvasElement,
@@ -862,18 +873,26 @@ const applyWallpaperLayout = (
             canvas.setAttribute(name, value);
         }
     }
+    if (layout.androidScaled) {
+        if (!canvas.hasAttribute("android-scaled")) {
+            canvas.setAttribute("android-scaled", "");
+        }
+    } else if (canvas.hasAttribute("android-scaled")) {
+        canvas.removeAttribute("android-scaled");
+    }
 };
 
 export const syncWallpaperLayoutAttrs = (): void => {
     const layout = getAppWallpaperLayout();
 
     defaultWallpaperLayoutAttrs = wallpaperLayoutAttrs(layout);
+    defaultWallpaperAndroidScaled = layout.androidScaled;
 
     if (typeof document === "undefined") return;
 
     document
         .querySelectorAll<HTMLCanvasElement>(
-            APP_WALLPAPER_CANVAS_SELECTOR
+            WALLPAPER_LAYOUT_CANVAS_SELECTOR
         )
         .forEach((canvas) => {
             applyWallpaperLayout(canvas, layout);
@@ -1018,11 +1037,11 @@ const calculateBufferSize = (
     limited: boolean;
 } => {
     const wantedWidth = roundCanvasDimension(
-        width * viewportScale * dpr
+        Math.min(width, screen.width) * viewportScale * dpr
     );
 
     const wantedHeight = roundCanvasDimension(
-        height * viewportScale * dpr
+        Math.min(height, screen.height) * viewportScale * dpr
     );
 
     const factor = Math.min(
@@ -1348,8 +1367,7 @@ if (typeof HTMLCanvasElement !== "undefined") {
 
                 set(
                     "transform",
-                    `translate(${left}px, ${top}px) ` +
-                    `scale(${scaleX}, ${scaleY})`
+                    `translate(${left}px, ${top}px) scale(${scaleX}, ${scaleY})`
                 );
 
                 this.$renderPass();
@@ -1712,7 +1730,8 @@ if (typeof HTMLCanvasElement !== "undefined") {
 
             const imageScale =
                 coverScale *
-                normalizeWallpaperScale(attr("scale"));
+                normalizeWallpaperScale(attr("scale")) *
+                (this.hasAttribute("android-scaled") || defaultWallpaperAndroidScaled ? 1.1 : 1);
 
             const drawWidth = imgWidth * imageScale;
             const drawHeight = imgHeight * imageScale;
