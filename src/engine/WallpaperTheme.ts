@@ -97,6 +97,53 @@ type OklchSample = {
 
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
 
+export type WallpaperSeedTheme = "light" | "dark";
+
+/**
+ * Wallpaper K-Means clusters can be near-black (OLED), near-white, or oversaturated.
+ * Clamp OKLCH L/C (not hue) so the accent/base seed stays usable in each theme.
+ * Material You and user-picked custom seeds bypass this on purpose.
+ */
+const WALLPAPER_SEED_BOUNDS: Record<WallpaperSeedTheme, { lMin: number; lMax: number; cMax: number }> = {
+    light: { lMin: 0.40, lMax: 0.9, cMax: 0.2 },
+    dark: { lMin: 0.30, lMax: 0.8, cMax: 0.2 }
+};
+
+export const resolveWallpaperSeedTheme = (): WallpaperSeedTheme => {
+    try {
+        if (typeof document !== "undefined") {
+            const root = document.documentElement;
+            const pinned = String(root.dataset.theme || root.getAttribute("data-theme") || "")
+                .trim()
+                .toLowerCase();
+            if (pinned === "light" || pinned === "dark") return pinned;
+            const scheme = String(getComputedStyle(root).colorScheme || "").toLowerCase();
+            const hasDark = scheme.includes("dark");
+            const hasLight = scheme.includes("light");
+            if (hasDark && !hasLight) return "dark";
+            if (hasLight && !hasDark) return "light";
+        }
+        return globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+    } catch {
+        return "light";
+    }
+};
+
+export const clampWallpaperSeedColor = (
+    hex: string,
+    theme: WallpaperSeedTheme = resolveWallpaperSeedTheme()
+): string => {
+    const raw = String(hex || "").trim();
+    if (!/^#[0-9a-f]{6}$/i.test(raw)) return raw;
+    const ok = oklch(parse(raw));
+    if (!ok) return raw;
+    const bounds = WALLPAPER_SEED_BOUNDS[theme];
+    const l = clamp(Number(ok.l ?? 0.5), bounds.lMin, bounds.lMax);
+    const c = clamp(Number(ok.c ?? 0), 0, bounds.cMax);
+    const h = Number.isFinite(Number(ok.h)) ? Number(ok.h) : 0;
+    return formatHex({ mode: "oklch", l, c, h }) || raw;
+};
+
 const hexOklch = (l: number, c: number, h: number, fallback: string): string =>
     formatHex({ mode: "oklch", l, c, h }) || fallback;
 
@@ -404,29 +451,37 @@ export const applyWallpaperThemeSeeds = (seeds: WallpaperThemeSeeds): void => {
     if (hasWallpaperPaper(next)) applyWallpaperPaperTokens(next);
     /* WHY: Material You / custom must keep `--base-color`; cache extract for later. */
     if (!wallpaperSeedsMayPaint()) return;
+
+    const theme = resolveWallpaperSeedTheme();
+    const painted: WallpaperThemeSeeds = {
+        ...next,
+        primary: clampWallpaperSeedColor(next.primary, theme),
+        secondary: clampWallpaperSeedColor(next.secondary, theme),
+        tertiary: clampWallpaperSeedColor(next.tertiary, theme)
+    };
     for (const host of themeHosts()) {
         for (const [prop, key] of SEED_PROPS) {
-            setStyleProperty(host, prop, next[key]);
+            setStyleProperty(host, prop, painted[key]);
         }
         /* WHY: --base-color is CSS-derived from --base-color-light/dark by theme. */
         host.style.removeProperty("--base-color");
     }
     
-    if (!isValidColor(next.primary)) return;
-    if (!isValidColor(next.secondary)) return;
-    if (!isValidColor(next.tertiary)) return;
+    if (!isValidColor(painted.primary)) return;
+    if (!isValidColor(painted.secondary)) return;
+    if (!isValidColor(painted.tertiary)) return;
 
     /* Late-mounted views inherit :root; stamp open roots for shadow isolation. */
     for (const el of themeTokenHosts()) {
-        setStyleProperty(el, "--color-primary", next.primary);
+        setStyleProperty(el, "--color-primary", painted.primary);
         el.style.removeProperty("--base-color");
-        setStyleProperty(el, "--color-secondary", next.secondary);
-        setStyleProperty(el, "--color-tertiary", next.tertiary);
+        setStyleProperty(el, "--color-secondary", painted.secondary);
+        setStyleProperty(el, "--color-tertiary", painted.tertiary);
     }
 
     //
     document.dispatchEvent(
-        new CustomEvent("u2-theme-change", { detail: { source: "wallpaper", seeds: next } })
+        new CustomEvent("u2-theme-change", { detail: { source: "wallpaper", seeds: painted } })
     );
 };
 
