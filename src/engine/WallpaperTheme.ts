@@ -58,7 +58,6 @@ const SEED_PROPS = [
     ["--color-primary", "primary"],
     ["--color-secondary", "secondary"],
     ["--color-tertiary", "tertiary"],
-    ["--base-color", "primary"],
     ["--wf-md-primary", "primary"],
     ["--wf-md-seed", "primary"],
     /* COMPAT: lure StyleRules / legacy --primary */
@@ -409,6 +408,8 @@ export const applyWallpaperThemeSeeds = (seeds: WallpaperThemeSeeds): void => {
         for (const [prop, key] of SEED_PROPS) {
             setStyleProperty(host, prop, next[key]);
         }
+        /* WHY: --base-color is CSS-derived from --base-color-light/dark by theme. */
+        host.style.removeProperty("--base-color");
     }
     
     if (!isValidColor(next.primary)) return;
@@ -418,7 +419,7 @@ export const applyWallpaperThemeSeeds = (seeds: WallpaperThemeSeeds): void => {
     /* Late-mounted views inherit :root; stamp open roots for shadow isolation. */
     for (const el of themeTokenHosts()) {
         setStyleProperty(el, "--color-primary", next.primary);
-        setStyleProperty(el, "--base-color", next.primary);
+        el.style.removeProperty("--base-color");
         setStyleProperty(el, "--color-secondary", next.secondary);
         setStyleProperty(el, "--color-tertiary", next.tertiary);
     }
