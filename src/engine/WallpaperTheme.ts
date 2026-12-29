@@ -105,8 +105,8 @@ export type WallpaperSeedTheme = "light" | "dark";
  * Material You and user-picked custom seeds bypass this on purpose.
  */
 const WALLPAPER_SEED_BOUNDS: Record<WallpaperSeedTheme, { lMin: number; lMax: number; cMax: number }> = {
-    light: { lMin: 0.40, lMax: 0.9, cMax: 0.2 },
-    dark: { lMin: 0.30, lMax: 0.8, cMax: 0.2 }
+    light: { lMin: 0.09, lMax: 1, cMax: 0.55 },
+    dark: { lMin: 0.001, lMax: 0.999, cMax: 0.6 }
 };
 
 export const resolveWallpaperSeedTheme = (): WallpaperSeedTheme => {
