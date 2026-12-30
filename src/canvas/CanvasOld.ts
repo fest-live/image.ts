@@ -458,7 +458,7 @@ export const initializeAppCanvasLayer = (container: HTMLElement): CanvasLayerSta
     canvas.style.filter = "none";
     canvas.style.backdropFilter = "none";
     canvas.style.setProperty("dynamic-range-limit", "no-limit");
-    canvas.style.setProperty("color-space", getCurrentDisplayColorSpace() || "display-p3");
+    canvas.style.setProperty("color-space", getCurrentDisplayColorSpace() || "srgb");
     canvas.style.setProperty("background-color", "transparent", "important");
     canvas.style.setProperty("opacity", "1", "important");
     canvas.setAttribute("is", "ui-canvas");
@@ -787,7 +787,7 @@ function getCurrentDisplayColorSpace() {
  * INVARIANT: always return a usable 2d context when the browser allows any.
  */
 const create2dContext = (canvas: HTMLCanvasElement): CanvasRenderingContext2D | null => {
-    const colorSpace = getCurrentDisplayColorSpace() || "display-p3";
+    const colorSpace = getCurrentDisplayColorSpace() || "srgb";
     const base: CanvasRenderingContext2DSettings = {
         alpha: true,
         desynchronized: true,
@@ -975,7 +975,7 @@ if (typeof HTMLCanvasElement != "undefined") {
                 this.style.setProperty("max-inline-size", "min(100cqi, 100dvi)");
                 this.style.setProperty("max-block-size", "min(100cqb, 100dvb)");
                 this.style.setProperty("dynamic-range-limit", "no-limit");
-                this.style.setProperty("color-space", getCurrentDisplayColorSpace() || "display-p3");
+                this.style.setProperty("color-space", getCurrentDisplayColorSpace() || "srgb");
                 this.style.setProperty("background-color", "transparent", "important");
                 this.style.setProperty("opacity", "1", "important");
                 this.style.setProperty("image-rendering", "auto", "important");

@@ -105,8 +105,8 @@ export type WallpaperSeedTheme = "light" | "dark";
  * Material You and user-picked custom seeds bypass this on purpose.
  */
 const WALLPAPER_SEED_BOUNDS: Record<WallpaperSeedTheme, { lMin: number; lMax: number; cMax: number }> = {
-    light: { lMin: 0.09, lMax: 1, cMax: 0.55 },
-    dark: { lMin: 0.001, lMax: 0.999, cMax: 0.6 }
+    light: { lMin: 0.09, lMax: 1.1, cMax: 0.55 },
+    dark: { lMin: 0.001, lMax: 1.1, cMax: 0.6 }
 };
 
 export const resolveWallpaperSeedTheme = (): WallpaperSeedTheme => {
@@ -222,23 +222,41 @@ const sampleImageMeanLuma = async (imgURL: string | Blob | File): Promise<number
             canvas.width = w;
             canvas.height = h;
         }
-        const ctx = canvas.getContext("2d");
+        const ctx = canvas.getContext("2d", {
+            alpha: true,
+            colorSpace: "srgb",
+            colorType: "float16",
+            toneMapping: { mode: "extended" }
+        });
         if (!ctx) {
             bitmap.close?.();
             return null;
         }
         ctx.drawImage(bitmap, 0, 0, w, h);
         bitmap.close?.();
-        const data = ctx.getImageData(0, 0, w, h).data;
+        const data = ctx.getImageData(0, 0, w, h, {
+            pixelFormat: "rgba-float16",
+            colorType: "float16",
+            colorSpace: "srgb"
+        }).data;
         let sum = 0;
         let n = 0;
         for (let i = 0; i < data.length; i += 16) {
-            const a = data[i + 3] ?? 255;
-            if (a < 16) continue;
-            const r = data[i]! / 255;
-            const g = data[i + 1]! / 255;
-            const b = data[i + 2]! / 255;
-            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if (data instanceof Float16Array || data instanceof Float32Array) {
+                const a = data[i + 3] ?? 1;
+                if (a < (16/256)) continue;
+                const r = data[i]!;
+                const g = data[i + 1]!;
+                const b = data[i + 2]!;
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            } else {
+                const a = data[i + 3] ?? 255;
+                if (a < 16) continue;
+                const r = data[i]! / 255;
+                const g = data[i + 1]! / 255;
+                const b = data[i + 2]! / 255;
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            }
             n++;
         }
         if (n < 8) return null;

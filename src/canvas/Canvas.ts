@@ -1012,8 +1012,10 @@ const create2dContext = (
     // это снижает требования к памяти и упрощает диагностику.
     try {
         return canvas.getContext("2d", {
-            alpha: true
-        });
+            alpha: true,
+            colorSpace: "srgb",
+            colorType: "float16",
+            toneMapping: { mode: "extended" }});
     } catch (error) {
         console.warn("[ui-canvas] 2D context creation failed", error);
         return null;

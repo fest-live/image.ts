@@ -115,7 +115,12 @@ const getClusterImageData = async (imgURL)=>{
             ? new OffscreenCanvas(width, height)
             : Object.assign(document.createElement("canvas"), { width, height });
 
-        const ctx: any = offset.getContext("2d");
+        const ctx: any = offset.getContext("2d", {
+            alpha: true,
+            colorSpace: "srgb",
+            colorType: "float16",
+            toneMapping: { mode: "extended" }
+        });
         if (ctx) {
             // The blur radius scales with the downsample factor: 16px at full
             // scale is 2px here, which is the same relative softness.
@@ -124,8 +129,8 @@ const getClusterImageData = async (imgURL)=>{
         }
 
         const img = ctx?.getImageData?.(0, 0, width, height, {
-            storageFormat: "float32",
-            pixelFormat: "rgba-float32",
+            pixelFormat: "rgba-float16",
+            colorType: "float16",
             colorSpace: "srgb"
         });
 
@@ -133,7 +138,7 @@ const getClusterImageData = async (imgURL)=>{
         if (!data) return [];
 
         const allCount = (width * height) || 0;
-        const dv: number = 1 / 255;
+        const dv: number = (data instanceof Float32Array || data instanceof Float16Array) ? 1 : (1 / 255);
         const fp32: any[] = [];
         for (let s=0;s<allCount;s++) {
             // TODO: more smart method for color selection
